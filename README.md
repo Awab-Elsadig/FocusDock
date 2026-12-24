@@ -7,8 +7,21 @@ A compact always-on-top Windows checklist for keeping the current work in view.
 - Right-click the header to toggle startup, snap to an edge or quit. Tasks stay on this PC and survive restarts.
 - Animations follow the Windows "Animation effects" setting.
 
-Build with the .NET 11 Windows Desktop SDK: `dotnet publish -c Release -o publish`.
+## Build and run
+
+You need Windows and the [.NET 11 SDK](https://dotnet.microsoft.com/download).
+
+```powershell
+dotnet publish -c Release -o publish
+.\publish\FocusDock.exe
+```
 
 ## Optional Awabio Tasks sync
 
+[Awabio](https://awaab.dev) is my personal workspace app. You do not need it to use the dock.
+
 Set the Windows user environment variables FOCUSDOCK_FOCUS_URL (the trusted HTTPS URL ending in /api/focus-dock; only its origin is used) and FOCUSDOCK_TASKS_TOKEN (the Tasks sync token), then restart the dock.  Without a Tasks token the local-only Active/Done behavior stays available. With it, the dock sends its own changes right away and reads Awabio at startup and when it is opened or clicked. It does not poll. A failed sync is retried once a minute, five times at most; the next change or opening tries again. It syncs each task's Active, Waiting or Done status and its subtasks in both directions. When both sides changed, each field and each subtask is merged on its own. The first subtask sync joins both checklists and removes nothing. An Awabio without subtask sync still works; subtasks then stay on this PC. It keeps local changes during outages, uses stable IDs to avoid duplicate imports, and waits for the Undo grace period before syncing a deletion. The Done view still shows the most recent 20; older synced history is retained rather than deleted online.
+
+## License
+
+MIT. The bundled Plus Jakarta Sans font has its own license in `Assets/OFL-PlusJakartaSans.txt`.
