@@ -1,0 +1,52 @@
+using System.IO;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Threading.Tasks;
+
+namespace FocusDock;
+
+internal sealed class SharedFocus(Uri endpoint, string token)
+{
+    private static readonly HttpClient Client = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+    {
+        Timeout = TimeSpan.FromSeconds(7),
+        MaxResponseContentBufferSize = 4096
+    };
+
+    internal static SharedFocus? FromSettings()
+    {
+        static string? Get(string name) => Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User)
+            ?? Environment.GetEnvironmentVariable(name);
+        var url = Get("FOCUSDOCK_FOCUS_URL")?.Trim();
+        var key = Get("FOCUSDOCK_FOCUS_TOKEN")?.Trim();
+        if (string.IsNullOrEmpty(key) || key.Length > 256 || key.Any(c => char.IsWhiteSpace(c) || char.IsControl(c))
+            || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps
+            || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0
+            || uri.AbsolutePath != "/api/focus-dock") return null;
+        return new SharedFocus(uri, key);
+    }
+
+    internal async Task<(bool Ok, string? Title)> ReadAsync()
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, endpoint);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            using var response = await Client.SendAsync(request);
+            if (!response.IsSuccessStatusCode) return (false, null);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("title", out var field))
+                return (false, null);
+            if (field.ValueKind == JsonValueKind.Null) return (true, null);
+            if (field.ValueKind != JsonValueKind.String) return (false, null);
+            var title = field.GetString()?.Trim();
+            return title is { Length: > 0 and <= 120 } && !title.Any(char.IsControl) ? (true, title) : (false, null);
+        }
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException or IOException or FormatException)
+        {
+            return (false, null);
+        }
+    }
+}

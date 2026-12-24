@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FocusDock</AssemblyName>
+    <ApplicationIcon>Assets\FocusDock.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\*.ttf" />
+    <Resource Include="Assets\FocusDock.ico" />
+    <None Update="Assets\OFL-PlusJakartaSans.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

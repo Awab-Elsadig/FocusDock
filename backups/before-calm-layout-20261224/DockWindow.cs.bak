@@ -1,0 +1,1156 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+namespace FocusDock;
+
+internal sealed class DockWindow : Window
+{
+    private const double PanelWidth = 320;
+    private const double ComposerHeight = 30;
+    private const double ShadowRoom = 24;
+    private const double TallestPanel = 720;
+    private static readonly TimeSpan ExpandMotion = TimeSpan.FromMilliseconds(320);
+    private static readonly TimeSpan ExpandFade = TimeSpan.FromMilliseconds(160);
+    private static readonly TimeSpan CollapseFade = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan CollapseMotion = TimeSpan.FromMilliseconds(230);
+    private const double NotchWidth = 62;
+    private const double SideWidth = 29;
+    private static readonly FontFamily Jakarta = new(new Uri("pack://application:,,,/"), "./Assets/#Plus Jakarta Sans");
+    private static readonly FontFamily JakartaSemi = new(new Uri("pack://application:,,,/"), "./Assets/#Plus Jakarta Sans SemiBold");
+    private static readonly string[] Tints = ["#83B8FF", "#AC9BF5", "#81D7C5", "#F2A3BC", "#E6C083", "#A9CE8F", "#91D5EC", "#F2A884"];
+    private readonly string _placementPath;
+    private DockPlacement _placement;
+    private Point? _pressPoint;
+    private Point _origin;
+    private bool _dragging;
+    private StackPanel? _expandedBody;
+    // The window keeps one size; only the panel inside it animates, so nothing flashes on resize.
+    private readonly Grid _host = new() { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
+    private readonly Border _shell = new() { BorderThickness = new Thickness(1), ClipToBounds = true };
+    private readonly Border _shadow = new()
+    {
+        Effect = new DropShadowEffect { BlurRadius = 22, ShadowDepth = 5, Direction = 270, Opacity = .4, Color = Colors.Black }
+    };
+    private FrameworkElement? _layout;
+    private bool _animating, _renderPending;
+    private int _motion;
+    private static readonly Brush Ink = Brush("#EEF2FA"), Muted = Brush("#8D99B0"), Blue = Brush("#8AB4FF");
+    private static readonly Brush BorderTone = Brush("#1FFFFFFF"), PanelTone = Brush("#10151F");
+    private static readonly Brush Surface = Brush("#181F2C"), Raised = Brush("#222B3B"), Well = Brush("#0B0F17");
+    private readonly TaskStore _store;
+    private readonly DockDetails _details;
+    private Guid? _editStepsFor;
+    private string _stepDraft = "";
+    private readonly DispatcherTimer _watch = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly DispatcherTimer _undoExpiry = new() { Interval = TimeSpan.FromSeconds(5) };
+    private bool _expanded, _history, _fullscreenHidden, _closing;
+    private readonly SharedFocus? _sharedFocus;
+    private readonly TaskSync? _taskSync;
+    private bool _syncAgain;
+    private readonly DispatcherTimer _syncRetry = new() { Interval = TimeSpan.FromMinutes(1) };
+    private bool _tasksBusy, _windowClosed;
+    private bool _showFocus, _focusBusy, _focusChecked, _focusAvailable;
+    private string? _focusTitle;
+    private TextBlock? _focusText;
+    private TextBlock? _focusStatus;
+    private bool _undoVisible;
+    private DateTimeOffset _undoExpiresAt;
+    private TextBox? _composer;
+    private Button? _header, _add, _activeTab, _historyTab, _undo;
+    private readonly Dictionary<Guid, ButtonBase> _doneButtons = new();
+    private readonly Dictionary<Guid, Button> _waitButtons = new(), _restoreButtons = new(), _deleteButtons = new();
+    private string _draft = "";
+    private string? _error;
+
+    public DockWindow(TaskStore store, string? placementPath = null)
+    {
+        _store = store;
+        if (placementPath is null)
+        {
+            _sharedFocus = SharedFocus.FromSettings();
+            _taskSync = TaskSync.FromSettings(Program.DataFolder);
+            _store.SyncEnabled = _taskSync is not null;
+        }
+        _showFocus = false;
+        _placementPath = placementPath ?? Path.Combine(Program.DataFolder, "placement.json");
+        _placement = DockPlacement.Read(_placementPath);
+        _details = new DockDetails(Path.Combine(Path.GetDirectoryName(_placementPath)!, "dock-details.json"));
+        _expanded = _details.Expanded;
+        _focusTitle = _details.FocusTitle;
+        Title = "Focus Dock";
+        FontFamily = Jakarta;
+        Icon = BitmapFrame.Create(new Uri("pack://application:,,,/Assets/FocusDock.ico"));
+        FontSize = 13;
+        Foreground = Ink;
+        Background = Brushes.Transparent;
+        AllowsTransparency = true;
+        WindowStyle = WindowStyle.None;
+        ResizeMode = ResizeMode.NoResize;
+        ShowInTaskbar = false;
+        ShowActivated = false;
+        if (!Application.Current.Resources.MergedDictionaries.Contains(Theme.Resources))
+            Application.Current.Resources.MergedDictionaries.Add(Theme.Resources);
+        _shadow.Background = _shell.Background = PanelTone;
+        _shell.BorderBrush = BorderTone;
+        _host.Children.Add(_shadow);
+        _host.Children.Add(_shell);
+        var root = new Grid();
+        root.Children.Add(_host);
+        Content = root;
+        SourceInitialized += (_, _) =>
+        {
+            var handle = new WindowInteropHelper(this).Handle;
+            SetWindowLong(handle, -20, (GetWindowLong(handle, -20) | 0x80) & ~0x40000);
+        };
+        Topmost = true;
+        UseLayoutRounding = true;
+        SnapsToDevicePixels = true;
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Escape || !_expanded) return;
+            e.Handled = true;
+            Collapse();
+        };
+        Activated += (_, _) => { RefreshFromAwabio(); if (_expanded && _details.Unread) { _details.ReadUpdates(); Dispatcher.BeginInvoke(DispatcherPriority.Background, () => { if (_expanded && !IsMouseCaptureWithin) Render(); }); } };
+        SystemEvents.DisplaySettingsChanged += DisplayChanged;
+        Closed += (_, _) => { _windowClosed = true; _syncRetry.Stop(); _focusText = null; _focusStatus = null; _watch.Stop(); _undoExpiry.Stop(); SystemEvents.DisplaySettingsChanged -= DisplayChanged; };
+        Loaded += (_, _) =>
+        {
+            _watch.Start();
+            RefreshFromAwabio();
+        };
+        _syncRetry.Tick += (_, _) => { _ = SyncTasksAsync(); };
+        _watch.Tick += (_, _) => { UpdateFullscreen(); ProcessAssistantUpdates(); };
+        _undoExpiry.Tick += (_, _) => { _undoExpiry.Stop(); _undoVisible = false; Render(); _ = SyncTasksAsync(); };
+        Render();
+    }
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(IntPtr handle, int index);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+    private static extern int SetWindowLong(IntPtr handle, int index, int value);
+
+    private static SolidColorBrush Brush(string hex)
+    {
+        var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+        brush.Freeze();
+        return brush;
+    }
+
+    private void DisplayChanged(object? sender, EventArgs args) => Dispatcher.InvokeAsync(() =>
+    {
+        if (_closing) FinishCollapse();
+        else { StopMotion(); Render(); }
+    });
+
+    private Size NotchSize => _placement.Edge == DockEdge.Top ? new Size(NotchWidth, 26) : new Size(SideWidth, 56);
+    private static double ExpandedWidth => Math.Min(PanelWidth, SystemParameters.WorkArea.Width - 20);
+    private Rect NotchRect() =>
+        new(_placement.Position(SystemParameters.WorkArea, NotchSize.Width, NotchSize.Height), NotchSize);
+    private Rect HostRect() => new(Left + _host.Margin.Left, Top + _host.Margin.Top, _host.ActualWidth, _host.ActualHeight);
+    private Thickness Inset(Rect rect) => new(rect.X - Left, rect.Y - Top, 0, 0);
+
+    private Rect PanelRect()
+    {
+        _layout!.Measure(new Size(ExpandedWidth - 2, double.PositiveInfinity));
+        var size = new Size(ExpandedWidth, _layout.DesiredSize.Height + 2);
+        return new(_placement.Position(SystemParameters.WorkArea, size.Width, size.Height), size);
+    }
+
+    private void Reposition()
+    {
+        if (_dragging) return;
+        var area = SystemParameters.WorkArea;
+        Width = ExpandedWidth + ShadowRoom * 2;
+        // Only as tall as the biggest panel, centred where the dock sits.
+        var tallest = Math.Min(TallestPanel, area.Height);
+        Height = tallest + ShadowRoom * 2;
+        BeginAnimation(LeftProperty, null); BeginAnimation(TopProperty, null);
+        Left = _placement.Position(area, ExpandedWidth, 0).X - ShadowRoom;
+        Top = _placement.Position(area, ExpandedWidth, tallest).Y - ShadowRoom;
+        Place();
+    }
+
+    private void Place()
+    {
+        if (_animating || _layout is null) return;
+        var rect = _expanded ? PanelRect() : NotchRect();
+        _host.Width = rect.Width;
+        _host.Height = _expanded ? double.NaN : rect.Height;
+        _host.Margin = Inset(rect);
+    }
+
+    private void SetPlacement(DockPlacement value, bool animate)
+    {
+        var from = HostRect().TopLeft;
+        void Move()
+        {
+            _placement = value;
+            try { value.Save(_placementPath); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _error = "Couldn’t save the dock position to this PC."; }
+            StopMotion();
+            Render();
+        }
+        if (!animate || !IsLoaded || !SystemParameters.ClientAreaAnimation) { Move(); return; }
+
+        // Windows moves a transparent window before WPF redraws it, which flashes the old picture
+        // in the new place. So blank it, move once the blank frame is on screen, then show it.
+        Opacity = 0;
+        AfterFrames(() =>
+        {
+            Move();
+            var goal = new Point(Left + _host.Margin.Left, Top + _host.Margin.Top);
+            AnimatePosition(LeftProperty, Left + from.X - goal.X, Left);
+            AnimatePosition(TopProperty, Top + from.Y - goal.Y, Top);
+            AfterFrames(() => Opacity = 1);
+        });
+    }
+
+    private static void AfterFrames(Action action)
+    {
+        var frames = 0;
+        void Tick(object? sender, EventArgs args)
+        {
+            if (++frames < 3) return;
+            CompositionTarget.Rendering -= Tick;
+            action();
+        }
+        CompositionTarget.Rendering += Tick;
+    }
+
+    private void AnimatePosition(DependencyProperty property, double from, double to)
+    {
+        if (!double.IsFinite(from) || Math.Abs(from - to) < 1) return;
+        var slide = new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(155))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            FillBehavior = FillBehavior.Stop
+        };
+        BeginAnimation(property, slide);
+    }
+
+    private Point PointerOnScreen(MouseEventArgs e)
+    {
+        var screen = PointToScreen(e.GetPosition(this));
+        return PresentationSource.FromVisual(this)?.CompositionTarget?.TransformFromDevice.Transform(screen) ?? screen;
+    }
+
+    private void WireDrag(Button handle)
+    {
+        handle.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            if (_closing) return;
+            BeginAnimation(LeftProperty, null); BeginAnimation(TopProperty, null);
+            _pressPoint = PointerOnScreen(e);
+            _origin = new Point(Left, Top);
+        };
+        handle.PreviewMouseMove += (_, e) =>
+        {
+            if (_pressPoint is not Point press || e.LeftButton != MouseButtonState.Pressed) return;
+            var delta = PointerOnScreen(e) - press;
+            if (!_dragging && Math.Abs(delta.X) < SystemParameters.MinimumHorizontalDragDistance
+                && Math.Abs(delta.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+            _dragging = true;
+            Left = _origin.X + delta.X; Top = _origin.Y + delta.Y;
+            e.Handled = true;
+        };
+        handle.PreviewMouseLeftButtonUp += (_, e) =>
+        {
+            _pressPoint = null;
+            if (!_dragging) return;
+            var point = PointerOnScreen(e);
+            e.Handled = true;
+            _dragging = false;
+            SetPlacement(DockPlacement.Snap(point, SystemParameters.WorkArea), animate: true);
+            handle.ReleaseMouseCapture();
+        };
+        handle.LostMouseCapture += (_, _) =>
+        {
+            _pressPoint = null;
+            if (!_dragging) return;
+            _dragging = false;
+            Reposition();
+        };
+    }
+
+    private void Expand()
+    {
+        var animate = IsLoaded && SystemParameters.ClientAreaAnimation;
+        var from = HostRect();
+        StopMotion();
+        _closing = false;
+        _expanded = true;
+        try { _details.SetExpanded(true); _details.ReadUpdates(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        RefreshFromAwabio();
+        _showFocus = false;
+        _history = false;
+        // Hold the panel at the notch while the new content is built, so no full-size frame ever shows.
+        if (animate) { _animating = true; _host.Width = from.Width; _host.Height = from.Height; _host.Margin = Inset(from); }
+        Render(force: true);
+        if (animate && _expandedBody is { } body && _layout is { } layout)
+        {
+            var to = PanelRect();
+            layout.Width = to.Width - 2;
+            Morph(from, to, ExpandMotion, new QuinticEase { EasingMode = EasingMode.EaseOut }, () =>
+            {
+                _animating = false;
+                layout.Width = double.NaN;
+                if (_renderPending) Render(); else Place();
+                ClearMotion();
+            });
+            var fade = new CubicEase { EasingMode = EasingMode.EaseOut };
+            foreach (var part in new UIElement?[] { body, _header })
+            {
+                if (part is null) continue;
+                part.Opacity = 0;
+                part.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, ExpandFade) { BeginTime = TimeSpan.FromMilliseconds(80), EasingFunction = fade });
+            }
+        }
+    }
+
+    private void Collapse()
+    {
+        if (_closing) return;
+        if (!IsLoaded || !SystemParameters.ClientAreaAnimation || _expandedBody is not { } body || _layout is not { } layout)
+        {
+            FinishCollapse();
+            return;
+        }
+
+        var from = HostRect();
+        _closing = _animating = true;
+        body.IsHitTestVisible = false;
+        body.IsEnabled = false;
+        layout.Width = ExpandedWidth - 2;
+        Morph(from, NotchRect(), CollapseMotion, new CubicEase { EasingMode = EasingMode.EaseInOut },
+            () => { if (_closing) FinishCollapse(animated: true); });
+
+        var fadeEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        foreach (var part in new UIElement?[] { body, _header })
+            part?.BeginAnimation(OpacityProperty, new DoubleAnimation(part.Opacity, 0, CollapseFade) { EasingFunction = fadeEase });
+    }
+
+    // Animates real size and position (not a scale), so text and corners never stretch.
+    private void Morph(Rect from, Rect to, TimeSpan time, IEasingFunction ease, Action done)
+    {
+        ClearMotion();
+        var motion = ++_motion;
+        var start = Inset(from);
+        var end = Inset(to);
+        _host.Width = from.Width; _host.Height = from.Height; _host.Margin = start;
+        var height = new DoubleAnimation(from.Height, to.Height, time) { EasingFunction = ease };
+        height.Completed += (_, _) =>
+        {
+            if (motion != _motion) return;
+            _host.Width = to.Width; _host.Height = to.Height; _host.Margin = end;
+            done();
+        };
+        _host.BeginAnimation(WidthProperty, new DoubleAnimation(from.Width, to.Width, time) { EasingFunction = ease });
+        _host.BeginAnimation(MarginProperty, new ThicknessAnimation(start, end, time) { EasingFunction = ease });
+        _host.BeginAnimation(HeightProperty, height);
+    }
+
+    private void ClearMotion()
+    {
+        _host.BeginAnimation(WidthProperty, null);
+        _host.BeginAnimation(HeightProperty, null);
+        _host.BeginAnimation(MarginProperty, null);
+    }
+
+    private void StopMotion()
+    {
+        _motion++;
+        _animating = false;
+        ClearMotion();
+    }
+
+    private void FinishCollapse(bool animated = false)
+    {
+        _closing = false;
+        _expanded = false;
+        try { _details.SetExpanded(false); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        _animating = false;
+        _motion++;
+        Render();
+        ClearMotion();
+        // The notch content is rebuilt at the end of the shrink; fade it in instead of popping.
+        if (animated && _header is { } header)
+            header.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(110))
+                { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+    }
+
+    private void FocusComposer()
+    {
+        if (_composer is not TextBox input) return;
+        input.Focus();
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (_expanded && !_closing && ReferenceEquals(input, _composer)) Keyboard.Focus(input);
+        });
+    }
+
+    private void Apply(Action action)
+    {
+        try { action(); _error = null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _error = "Couldn’t save to this PC. Try again."; }
+        Render();
+        Dispatcher.BeginInvoke(() => { _ = SyncTasksAsync(); });
+    }
+
+    private void ApplyUndoable(Action action)
+    {
+        Apply(action);
+        if (!_store.CanUndo) return;
+        _undoVisible = true;
+        _undoExpiresAt = DateTimeOffset.UtcNow + _undoExpiry.Interval;
+        _undoExpiry.Stop();
+        _undoExpiry.Start();
+        Render();
+    }
+
+    private void AddTask()
+    {
+        Apply(() =>
+        {
+            if (_store.Add(_draft)) { _draft = ""; _history = false; }
+        });
+        FocusComposer();
+    }
+
+    private void UpdateFullscreen()
+    {
+        var hide = ForegroundIsFullscreen();
+        if (hide == _fullscreenHidden) return;
+        _fullscreenHidden = hide;
+        if (hide) Hide(); else { Reposition(); Show(); }
+    }
+
+    private async System.Threading.Tasks.Task RefreshFocusAsync()
+    {
+        if (_sharedFocus is null || _focusBusy) return;
+        _focusBusy = true;
+        try
+        {
+            var (ok, title) = await _sharedFocus.ReadAsync();
+            _focusChecked = true;
+            _focusAvailable = ok;
+            if (ok)
+            {
+                bool changed = _focusTitle != title;
+                bool unread = _details.Unread;
+                _focusTitle = title;
+                try { _details.ObserveFocus(title, _expanded && IsActive); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                if (!_closing && ((!_expanded && unread != _details.Unread) || (_expanded && changed))) Render();
+            }
+            UpdateFocusView();
+        }
+        finally { _focusBusy = false; }
+    }
+
+    private void UpdateFocusView()
+    {
+        if (_focusText is null || _focusStatus is null) return;
+        _focusText.Text = _focusTitle ?? (!_focusChecked ? "Checking Awabio…" :
+            _focusAvailable ? "No focus set in Awabio." : "No shared focus available.");
+        _focusStatus.Text = _focusChecked && !_focusAvailable ? "Not synced · will retry" : "";
+        _focusStatus.Visibility = string.IsNullOrEmpty(_focusStatus.Text) ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    // There is no polling: Awabio is read at startup and when the dock is opened or clicked.
+    private void RefreshFromAwabio()
+    {
+        if (!_tasksBusy) _ = SyncTasksAsync();
+        _ = RefreshFocusAsync();
+    }
+
+    private async System.Threading.Tasks.Task SyncTasksAsync()
+    {
+        if (_taskSync is null || _windowClosed || _undoVisible) return;
+        if (_tasksBusy) { _syncAgain = true; return; }
+        _tasksBusy = true;
+        // Runs only after a failed sync, and stops at the first success.
+        _syncRetry.Start();
+        try
+        {
+            var captured = _store.Items.ToList();
+            var deletes = _store.ReadDeletes();
+            var state = await _taskSync.ExchangeAsync(captured, deletes);
+            if (state is null || _windowClosed) return;
+            var beforeApply = _store.Items.ToArray();
+            _store.ApplySync(captured, state.State.Items, state.ReconciledDeletes);
+            bool changed = !beforeApply.SequenceEqual(_store.Items);
+            if (changed) _details.RemoteTasksChanged(_expanded && !_closing && IsActive);
+            _taskSync.SaveBaseline(state.State);
+            _syncRetry.Stop();
+            if (!_closing && changed)
+            {
+                var focused = _composer?.IsKeyboardFocusWithin == true;
+                var caret = _composer?.CaretIndex ?? 0;
+                Render();
+                if (focused && _composer is { } composer)
+                {
+                    composer.Focus();
+                    composer.CaretIndex = Math.Min(caret, composer.Text.Length);
+                }
+            }
+        }
+        catch (Exception e) when (e is System.Net.Http.HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException or FormatException)
+        {
+            // Leave the saved local tasks and pending delete journal alone. The retry timer is still running.
+        }
+        finally { _tasksBusy = false; }
+        if (_syncAgain) { _syncAgain = false; _ = SyncTasksAsync(); }
+    }
+
+    private void ProcessAssistantUpdates()
+    {
+        if (_windowClosed || _closing || _animating || _undoVisible) return;
+        var folder = Path.Combine(Path.GetDirectoryName(_placementPath)!, "updates");
+        if (!Directory.Exists(folder)) return;
+        bool changed = false;
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(folder, "*.json").OrderBy(File.GetCreationTimeUtc).Take(20))
+            {
+                try
+                {
+                    var update = System.Text.Json.JsonSerializer.Deserialize<DockUpdate>(File.ReadAllText(file),
+                        new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                    if (update is null || string.IsNullOrWhiteSpace(update.Title) || update.Title.Trim().Length > 120 ||
+                        (update.Steps ?? []).Any(step => string.IsNullOrWhiteSpace(step.Title) || step.Title.Trim().Length > 120))
+                        throw new System.Text.Json.JsonException("Invalid update.");
+                    var task = _store.Items.FirstOrDefault(t => t.Title == update.Title.Trim());
+                    if (task is null)
+                    {
+                        _store.Add(update.Title);
+                        task = _store.Items.Last(t => t.Title == update.Title.Trim());
+                        changed = true;
+                    }
+                    if (task.Done is null)
+                    {
+                        if (update.Waiting is bool waiting && task.Waiting != waiting)
+                        { _store.ToggleWaiting(task.Id); changed = true; }
+                        foreach (var step in update.Steps ?? [])
+                            changed |= _details.UpsertStep(task.Id, step.Title, step.Done);
+                    }
+                    File.Move(file, file + ".applied", overwrite: true);
+                }
+                catch (System.Text.Json.JsonException) { File.Move(file, file + ".invalid", overwrite: true); }
+            }
+            if (changed)
+            {
+                _details.RemoteTasksChanged(_expanded && IsActive);
+                Render();
+                _ = SyncTasksAsync();
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    private sealed record DockUpdate(string Title, bool? Waiting, UpdateStep[]? Steps);
+    private sealed record UpdateStep(string Title, bool Done);
+
+    private void Render(bool force = false)
+    {
+        // Background refreshes must not rebuild the panel mid-animation.
+        if (_animating && !force) { _renderPending = true; return; }
+        _renderPending = false;
+        _doneButtons.Clear(); _waitButtons.Clear(); _restoreButtons.Clear(); _deleteButtons.Clear();
+        _focusText = null; _focusStatus = null;
+        _expandedBody = null;
+        _composer = null; _add = null; _undo = null; _activeTab = null; _historyTab = null;
+        var active = _store.Active.OrderByDescending(t => !t.Waiting && t.Title == _focusTitle).ThenBy(t => t.Waiting).ToArray();
+        var history = _store.History.ToArray();
+        var area = SystemParameters.WorkArea;
+        _shell.CornerRadius = _shadow.CornerRadius = new CornerRadius(_expanded ? 18 : 13);
+        var layout = new StackPanel { VerticalAlignment = VerticalAlignment.Top };
+        _layout = layout;
+        _shell.Child = layout;
+        layout.SizeChanged += (_, _) => { if (_expanded && ReferenceEquals(layout, _layout)) Place(); };
+        var side = !_expanded && _placement.Edge != DockEdge.Top;
+        var caption = _expanded || _sharedFocus is not null || active.Length == 0 ? "" : active.Length.ToString();
+        _header = Command(caption, () => { if (_expanded && !_closing) Collapse(); else Expand(); },
+            "Toggle Focus Dock", transparent: true, icon: _expanded ? null : "dock", vertical: side);
+        _header.Height = _expanded ? 36 : side ? 54 : 24;
+        _header.Padding = new Thickness(0);
+        _header.Foreground = Blue;
+        _header.ContextMenu = BuildMenu();
+        _header.Cursor = Cursors.SizeAll;
+        if (_expanded)
+        {
+            _header.Template = HeaderTemplate;
+            var bar = new DockPanel { Width = ExpandedWidth - 2, Height = 36, Background = Brushes.Transparent };
+            var chevron = Icons.Mark(_placement.Edge == DockEdge.Left ? "left" : _placement.Edge == DockEdge.Right ? "right" : "up", Muted, 16);
+            chevron.Margin = new Thickness(0, 0, 20, 0);
+            DockPanel.SetDock(chevron, Dock.Right);
+            bar.Children.Add(chevron);
+            var heading = Text("Focus Dock", Ink, 14.5);
+            heading.FontFamily = JakartaSemi;
+            heading.Margin = new Thickness(20, 0, 0, 0);
+            heading.VerticalAlignment = VerticalAlignment.Center;
+            bar.Children.Add(heading);
+            _header.Content = bar;
+        }
+        else _header.ToolTip = "Click to open · Drag to snap to an edge";
+        WireDrag(_header);
+        var notch = new Grid();
+        notch.Children.Add(_header);
+        if (_details.Unread)
+        {
+            notch.Children.Add(new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4),
+                Background = Brush("#89D8FF"), HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 4, side ? 3 : 8, 0), IsHitTestVisible = false });
+            AutomationProperties.SetHelpText(_header, "New Focus Dock update. Open the Dock to clear.");
+        }
+        layout.Children.Add(notch);
+
+        if (!_expanded) { Reposition(); return; }
+
+        var body = new StackPanel { Margin = new Thickness(10, 0, 10, 10) };
+        _expandedBody = body;
+        layout.Children.Add(body);
+        var filters = new UniformGrid { Rows = 1 };
+        body.Children.Add(new Border { Background = Well, CornerRadius = new CornerRadius(12), Padding = new Thickness(3),
+            Margin = new Thickness(0, 0, 0, 6), Child = filters });
+        if (_sharedFocus is not null)
+            filters.Children.Add(Tab("Focus", null, "dock", _showFocus, "Current Focus from Awabio",
+                () => { _showFocus = true; _history = false; Render(); _ = RefreshFocusAsync(); }));
+        _activeTab = Tab("Active", active.Length, "list", !_showFocus && !_history, "Active local tasks",
+            () => { _showFocus = false; _history = false; Render(); FocusComposer(); });
+        _historyTab = Tab("Done", history.Length, "history", !_showFocus && _history, "Completed task history",
+            () => { _showFocus = false; _history = true; Render(); });
+        filters.Children.Add(_activeTab); filters.Children.Add(_historyTab);
+
+        if (_showFocus)
+        {
+            var focus = new StackPanel();
+            _focusText = Text("", Ink, wrap: true);
+            _focusStatus = Text("", Muted, 11);
+            focus.Children.Add(_focusText);
+            focus.Children.Add(_focusStatus);
+            var primary = active.FirstOrDefault(t => !t.Waiting && t.Title == _focusTitle);
+            if (primary is not null)
+            {
+                body.Children.Add(new ScrollViewer { Content = TaskCard(primary, 1), MaxHeight = Math.Max(110, Math.Min(420, area.Height * 0.55)),
+                    Margin = new Thickness(-4), VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            }
+            else body.Children.Add(Card(focus));
+            UpdateFocusView();
+            Reposition();
+            return;
+        }
+
+        if (!_history)
+        {
+            var addRow = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 6) };
+            _add = Command("Add", AddTask, "Add task", tone: true, icon: "plus");
+            _add.Height = ComposerHeight;
+            _add.Padding = new Thickness(14, 0, 14, 0);
+            _add.Margin = new Thickness(8, 0, 0, 0);
+            DockPanel.SetDock(_add, Dock.Right);
+            addRow.Children.Add(_add);
+            _composer = new TextBox
+            {
+                Text = _draft, MaxLength = 120, Height = ComposerHeight, Template = Theme.Composer, Padding = new Thickness(10, 0, 10, 0),
+                VerticalContentAlignment = VerticalAlignment.Center, Foreground = Ink, Background = Well, BorderBrush = BorderTone, CaretBrush = Ink
+            };
+            AutomationProperties.SetName(_composer, "New task");
+            _composer.TextChanged += (_, _) => { _draft = _composer.Text; _add.IsEnabled = !string.IsNullOrWhiteSpace(_draft); };
+            _composer.KeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; AddTask(); } };
+            _add.IsEnabled = !string.IsNullOrWhiteSpace(_draft);
+            var compose = new Grid();
+            compose.Children.Add(_composer);
+            var placeholder = Text("What are you working on?", Muted, 12.5);
+            placeholder.Margin = new Thickness(16, 0, 6, 0);
+            placeholder.VerticalAlignment = VerticalAlignment.Center;
+            placeholder.IsHitTestVisible = false;
+            var editor = _composer;
+            void SyncHint() => placeholder.Visibility =
+                editor.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            editor.TextChanged += (_, _) => SyncHint();
+            SyncHint();
+            compose.Children.Add(placeholder);
+            addRow.Children.Add(compose);
+            body.Children.Add(addRow);
+        }
+
+        var scroll = new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            MaxHeight = Math.Max(110, Math.Min(530, area.Height * 0.65))
+        };
+        body.Children.Add(scroll);
+        if (_history)
+        {
+            var list = new StackPanel();
+            scroll.Content = list;
+            if (history.Length == 0) list.Children.Add(Empty("Nothing completed yet."));
+            foreach (var task in history)
+            {
+                var row = new DockPanel { LastChildFill = true };
+                var remove = DeleteButton(task);
+                DockPanel.SetDock(remove, Dock.Right);
+                remove.Margin = new Thickness(4, 0, -4, 0);
+                row.Children.Add(remove);
+                var restore = Command("Restore", () => Apply(() => _store.Restore(task.Id)), "Restore " + task.Title, icon: "undo");
+                _restoreButtons[task.Id] = restore;
+                DockPanel.SetDock(restore, Dock.Right);
+                restore.Margin = new Thickness(10, 0, 0, 0);
+                row.Children.Add(restore);
+                var copy = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                copy.Children.Add(Text(task.Title, Ink, wrap: true));
+                var when = Text(task.Done!.Value.ToLocalTime().ToString("MMM d, h:mm tt"), Muted, 11);
+                when.Margin = new Thickness(0, 2, 0, 0);
+                copy.Children.Add(when);
+                row.Children.Add(copy);
+                list.Children.Add(Card(row));
+            }
+        }
+        else if (active.Length == 0) scroll.Content = Empty("Nothing active. What are you working on?");
+        else
+        {
+            // One column when tasks carry checklists, so steps don't wrap; otherwise two side by side.
+            Panel cards = new StackPanel();
+            scroll.Margin = new Thickness(-4);
+            scroll.Content = cards;
+            for (int i = 0; i < active.Length; i++) cards.Children.Add(TaskCard(active[i], i + 1));
+        }
+
+        if (_store.CanUndo && _undoVisible)
+        {
+            var remaining = _undoExpiresAt - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                _undoExpiry.Stop();
+                _undoVisible = false;
+                Dispatcher.BeginInvoke(() => { _ = SyncTasksAsync(); });
+            }
+            else body.Children.Add(UndoToast(remaining));
+        }
+        if (_error is not null) body.Children.Add(Text(_error, Brush("#FFB7BC"), wrap: true));
+        Reposition();
+    }
+
+    private Button Tab(string label, int? count, string icon, bool selected, string name, Action act)
+    {
+        var button = Command(label, act, name, transparent: true, icon: icon);
+        var row = (StackPanel)button.Content;
+        row.Children.RemoveAt(0);
+        row.Children.Insert(0, Icons.Mark(icon, selected ? Blue : Muted, 14));
+        ((TextBlock)row.Children[1]).Foreground = selected ? Ink : Muted;
+        if (count is > 0)
+            row.Children.Add(new TextBlock { Text = count.ToString(), Foreground = Muted, FontSize = 11.5,
+                Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+        if (selected) button.Background = Raised;
+        return button;
+    }
+
+    private Border UndoToast(TimeSpan remaining)
+    {
+        var message = _store.UndoIsDelete ? "Task deleted" : "Task completed";
+        _undo = Command("Undo", () =>
+        {
+            _undoExpiry.Stop();
+            _undoVisible = false;
+            Apply(_store.UndoLast);
+        }, "Undo last change", tone: true, icon: "undo");
+        _undo.Height = 28;
+
+        var row = new DockPanel { Margin = new Thickness(14, 6, 6, 6) };
+        _undo.Margin = new Thickness(8, 0, 0, 0);
+        DockPanel.SetDock(_undo, Dock.Right);
+        row.Children.Add(_undo);
+        var label = Text(message, Ink, 12);
+        label.VerticalAlignment = VerticalAlignment.Center;
+        row.Children.Add(label);
+
+        var content = new Grid();
+        content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(2) });
+        content.Children.Add(row);
+
+        var track = new Grid { Background = Raised };
+        var progress = new Border
+        {
+            Background = Blue,
+            RenderTransformOrigin = new Point(0, .5)
+        };
+        var fraction = Math.Clamp(remaining.TotalMilliseconds / _undoExpiry.Interval.TotalMilliseconds, 0, 1);
+        var fill = new ScaleTransform(fraction, 1);
+        progress.RenderTransform = fill;
+        track.Children.Add(progress);
+        Grid.SetRow(track, 1);
+        content.Children.Add(track);
+        fill.BeginAnimation(ScaleTransform.ScaleXProperty,
+            new DoubleAnimation(fraction, 0, remaining));
+
+        return new Border
+        {
+            Background = Surface,
+            BorderBrush = BorderTone,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Margin = new Thickness(0, 12, 0, 0),
+            ClipToBounds = true,
+            Child = content
+        };
+    }
+
+    private Border TaskCard(DockTask task, int position)
+    {
+        var details = new StackPanel();
+        var isFocus = !task.Waiting && task.Title == _focusTitle;
+        var title = new DockPanel { LastChildFill = true };
+        var remove = DeleteButton(task);
+        remove.Width = remove.Height = 24;
+        DockPanel.SetDock(remove, Dock.Right);
+        title.Children.Add(remove);
+        var wait = IconButton(task.Waiting ? "play" : "wait", () => Apply(() => _store.ToggleWaiting(task.Id)),
+            (task.Waiting ? "Resume " : "Mark waiting: ") + task.Title);
+        wait.ToolTip = task.Waiting ? "Resume" : "Move to waiting";
+        wait.Width = wait.Height = 24;
+        DockPanel.SetDock(wait, Dock.Right);
+        title.Children.Add(wait);
+        var done = Check(task.Title, false, "Complete task " + task.Title,
+            value => { if (value) ApplyUndoable(() => _store.Complete(task.Id)); });
+        ((TextBlock)done.Content).FontFamily = JakartaSemi;
+        if (isFocus) ((TextBlock)done.Content).Foreground = Blue;
+        _doneButtons[task.Id] = done; _waitButtons[task.Id] = wait;
+        title.Children.Add(done);
+        details.Children.Add(title);
+        if (isFocus || task.Waiting)
+        {
+            var status = Text(isFocus ? "Current focus" : "Waiting", isFocus ? Blue : Brush("#F2C77E"), 10.5);
+            status.Margin = new Thickness(32, -1, 0, 3);
+            details.Children.Add(status);
+        }
+        AddSteps(details, task);
+        var card = Card(details);
+        card.Margin = new Thickness(3, 2, 3, 2);
+        card.Padding = new Thickness(5, 4, 5, 4);
+        card.CornerRadius = new CornerRadius(9);
+        if (isFocus) card.BorderBrush = Brush("#46699B");
+        return card;
+    }
+
+    private void AddSteps(StackPanel details, DockTask task)
+    {
+        var steps = _details.Steps(task.Id);
+        var list = new StackPanel { Margin = new Thickness(18, 1, 0, 0) };
+        details.Children.Add(list);
+        foreach (var step in steps)
+        {
+            var row = new DockPanel { LastChildFill = true, Background = Brushes.Transparent };
+            var delete = IconButton("trash", () => Apply(() => _details.DeleteStep(task.Id, step.Id)), "Remove step " + step.Title);
+            delete.Opacity = 0;
+            row.MouseEnter += (_, _) => delete.Opacity = 1;
+            row.MouseLeave += (_, _) => delete.Opacity = 0;
+            delete.GotKeyboardFocus += (_, _) => delete.Opacity = 1;
+            delete.LostKeyboardFocus += (_, _) => delete.Opacity = 0;
+            DockPanel.SetDock(delete, Dock.Right);
+            row.Children.Add(delete);
+            row.Children.Add(Check(step.Title, step.Done, "Step: " + step.Title,
+                value => Apply(() => _details.ToggleStep(task.Id, step.Id, value))));
+            list.Children.Add(row);
+        }
+        if (_editStepsFor == task.Id)
+        {
+            var row = new DockPanel { LastChildFill = true, Margin = new Thickness(6, 6, 6, 0) };
+            var field = new TextBox { Text = _stepDraft, MaxLength = 120, Height = 32, Template = Theme.Composer,
+                Foreground = Ink, Background = Well, BorderBrush = BorderTone, CaretBrush = Ink,
+                VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(8, 0, 8, 0) };
+            AutomationProperties.SetName(field, "New step for " + task.Title);
+            field.TextChanged += (_, _) => _stepDraft = field.Text;
+            void Add()
+            {
+                if (string.IsNullOrWhiteSpace(field.Text)) return;
+                Apply(() => { _details.AddStep(task.Id, field.Text); _stepDraft = ""; _editStepsFor = null; });
+            }
+            var add = Command("Add", Add, "Save step", tone: true);
+            add.Height = 32;
+            add.Margin = new Thickness(6, 0, 0, 0);
+            DockPanel.SetDock(add, Dock.Right);
+            row.Children.Add(add);
+            row.Children.Add(field);
+            field.KeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; Add(); } };
+            field.Loaded += (_, _) => { if (field.IsVisible && _editStepsFor == task.Id) field.Focus(); };
+            list.Children.Add(row);
+        }
+        else if (steps.Length < 20)
+        {
+            var addStep = Command("Add step", () => { _editStepsFor = task.Id; _stepDraft = ""; Render(); }, "Add a step to " + task.Title, icon: "plus", transparent: true);
+            addStep.HorizontalAlignment = HorizontalAlignment.Left;
+            addStep.FontSize = 10.5;
+            addStep.Height = 23;
+            list.Children.Add(addStep);
+        }
+    }
+
+    private CheckBox Check(string label, bool checkedValue, string description, Action<bool> click)
+    {
+        var text = Text(label, Ink, 12.5, wrap: true);
+        if (checkedValue) text.TextDecorations = TextDecorations.Strikethrough;
+        var box = new CheckBox { IsChecked = checkedValue, Foreground = Ink, MinHeight = 26, Content = text };
+        AutomationProperties.SetName(box, description);
+        box.Click += (_, _) => click(box.IsChecked == true);
+        return box;
+    }
+
+    private static Button IconButton(string icon, Action act, string name)
+    {
+        var button = Command("", act, name, transparent: true, icon: icon);
+        var mark = Icons.Mark(icon, Muted, 14);
+        button.Content = mark;
+        button.Width = button.Height = 28;
+        button.Padding = new Thickness(0);
+        button.VerticalAlignment = VerticalAlignment.Center;
+        // Destructive actions turn red on hover.
+        button.MouseEnter += (_, _) => button.Content = Icons.Mark(icon, Brush("#FF9BA6"), 14);
+        button.MouseLeave += (_, _) => button.Content = mark;
+        return button;
+    }
+
+    private Button DeleteButton(DockTask task)
+    {
+        var button = IconButton("trash", () => ApplyUndoable(() => _store.Delete(task.Id)), "Delete " + task.Title);
+        button.ToolTip = "Delete task";
+        _deleteButtons[task.Id] = button;
+        return button;
+    }
+
+    private ContextMenu BuildMenu()
+    {
+        var menu = new ContextMenu();
+        var startup = new MenuItem { Header = "Open at Windows sign-in", IsCheckable = true, IsChecked = File.Exists(Program.StartupLink) };
+        startup.Click += (_, _) =>
+        {
+            try { if (startup.IsChecked) Program.EnableStartup(); else File.Delete(Program.StartupLink); }
+            catch { MessageBox.Show("Windows couldn’t change the startup shortcut.", "Focus Dock"); }
+        };
+        menu.Items.Add(startup);
+        var move = new MenuItem { Header = "Snap to edge" };
+        foreach (var edge in Enum.GetValues<DockEdge>())
+        {
+            var item = new MenuItem { Header = edge.ToString(), IsCheckable = true, IsChecked = _placement.Edge == edge };
+            item.Click += (_, _) => SetPlacement(new DockPlacement(edge, 0.5), animate: true);
+            move.Items.Add(item);
+        }
+        menu.Items.Add(move);
+        var quit = new MenuItem { Header = "Quit Focus Dock" };
+        quit.Click += (_, _) => Close();
+        menu.Items.Add(quit);
+        return menu;
+    }
+
+    private static Border Card(UIElement content) => new()
+    {
+        Background = Surface, BorderBrush = BorderTone, BorderThickness = new Thickness(1),
+        Padding = new Thickness(14, 12, 14, 12), CornerRadius = new CornerRadius(14),
+        Margin = new Thickness(0, 0, 0, 8), Child = content
+    };
+
+    private static Brush Mix(Brush accent, double strength)
+    {
+        var a = ((SolidColorBrush)accent).Color;
+        var bg = ((SolidColorBrush)PanelTone).Color;
+        return new SolidColorBrush(Color.FromRgb(
+            (byte)(bg.R + ((a.R - bg.R) * strength)), (byte)(bg.G + ((a.G - bg.G) * strength)),
+            (byte)(bg.B + ((a.B - bg.B) * strength))));
+    }
+
+    private static TextBlock Empty(string text)
+    {
+        var block = Text(text, Muted, wrap: true);
+        block.Margin = new Thickness(0, 16, 0, 16);
+        block.TextAlignment = TextAlignment.Center;
+        return block;
+    }
+
+    private static TextBlock Text(string text, Brush color, double size = 13, bool wrap = false) => new()
+    {
+        Text = text, Foreground = color, FontSize = size, TextWrapping = wrap ? TextWrapping.Wrap : TextWrapping.NoWrap
+    };
+
+    private static Button Command(string text, Action act, string name, bool tone = false, bool transparent = false, string? icon = null, bool vertical = false)
+    {
+        var button = new Button
+        {
+            Cursor = Cursors.Hand, Height = 30, Padding = new Thickness(10, 0, 10, 0), FocusVisualStyle = null,
+            Foreground = tone ? Blue : Muted, Background = transparent ? Brushes.Transparent : tone ? Brush("#22355C") : Raised,
+            FontFamily = JakartaSemi, BorderBrush = transparent ? Brushes.Transparent : BorderTone,
+            BorderThickness = new Thickness(0), Template = Theme.Button, HorizontalContentAlignment = HorizontalAlignment.Center
+        };
+        if (icon is null) button.Content = text;
+        else
+        {
+            var row = new StackPanel
+            {
+                Orientation = vertical ? Orientation.Vertical : Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            row.Children.Add(Icons.Mark(icon, tone || transparent ? Blue : Muted, transparent ? 16 : 14));
+            if (text.Length > 0) row.Children.Add(new TextBlock
+            {
+                Text = text, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = vertical ? new Thickness(0, 3, 0, 0) : new Thickness(5, 0, 0, 0)
+            });
+            button.Content = row;
+        }
+        button.Click += (_, _) => act();
+        AutomationProperties.SetName(button, name);
+        return button;
+    }
+
+    // The header is a drag handle, so it has no hover fill.
+    private static readonly ControlTemplate HeaderTemplate = MakeHeaderTemplate();
+
+    private static ControlTemplate MakeHeaderTemplate()
+    {
+        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+        presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        return new ControlTemplate(typeof(Button)) { VisualTree = presenter };
+    }
+
+    internal void TestInteractions()
+    {
+        static void Click(ButtonBase? button)
+        {
+            if (button is null) throw new Exception("Control missing.");
+            if (button is CheckBox box) box.IsChecked = true;
+            button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        }
+        if (!_expanded || !_details.Expanded) throw new Exception("Checklist did not start open.");
+        foreach (var font in new[] { Jakarta, JakartaSemi })
+        {
+            if (!new Typeface(font, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal).TryGetGlyphTypeface(out var glyph)
+                || !glyph.FamilyNames.Values.Any(name => name.Contains("Plus Jakarta Sans")))
+                throw new Exception("Bundled Plus Jakarta Sans did not resolve: " + font.Source);
+        }
+        if (_composer!.Height != _add!.Height) throw new Exception("Composer and Add heights differ.");
+        _composer.Text = "Edit video";
+        Click(_add);
+        _composer!.Text = "Make PDF";
+        Click(_add);
+        var video = _store.Active.First().Id;
+        var pdf = _store.Active.Last().Id;
+        _details.AddStep(video, "Test step");
+        var step = _details.Steps(video).Single();
+        _details.ToggleStep(video, step.Id, true);
+        if (!_details.Steps(video).Single().Done || !_store.Active.Any(t => t.Id == video))
+            throw new Exception("Completing a step must not complete its task.");
+        _details.RemoteTasksChanged(false);
+        if (!_details.Unread) throw new Exception("Remote activity did not mark unread.");
+        _details.ReadUpdates();
+        if (_details.Unread) throw new Exception("Reading updates did not clear unread.");
+        Click(_waitButtons[video]);
+        VerifyActionRow(video);
+        VerifyActionRow(pdf);
+        Click(_doneButtons[video]);
+        if (_store.Active.Single().Id != pdf || !_store.History.Single().Waiting)
+            throw new Exception("Parallel task workflow failed.");
+        Click(_undo);
+        if (_store.Active.Count() != 2 || !_store.Active.First().Waiting) throw new Exception("Undo failed.");
+        Click(_doneButtons[pdf]);
+        Click(_historyTab);
+        Click(_restoreButtons[pdf]);
+        if (_store.Active.Count() != 2) throw new Exception("History restore failed.");
+        Click(_activeTab);
+        Click(_deleteButtons[video]);
+        if (_store.Active.Single().Id != pdf || !_store.UndoIsDelete) throw new Exception("Delete removed the wrong task.");
+        Click(_undo);
+        if (_store.Active.First().Id != video || !_store.Active.First().Waiting) throw new Exception("Undo delete did not restore order/state.");
+        Click(_doneButtons[pdf]);
+        Click(_historyTab);
+        Click(_deleteButtons[pdf]);
+        if (_store.History.Any()) throw new Exception("Deleting history failed.");
+        Click(_undo);
+        if (_store.History.Single().Id != pdf) throw new Exception("Undo did not restore the history entry.");
+        Click(_restoreButtons[pdf]);
+        Click(_header);
+        if (_expanded || _details.Expanded || _host.Width != NotchWidth) throw new Exception("Collapse failed or did not persist.");
+        if (_store.Active.Select(t => t.Tint).Distinct().Count() != 2) throw new Exception("Task tint rotation failed.");
+        var area = new Rect(0, 0, 1600, 900);
+        foreach (var (point, edge) in new[] {
+            (new Point(400, 5), DockEdge.Top), (new Point(4, 390), DockEdge.Left), (new Point(1590, 580), DockEdge.Right) })
+        {
+            var snap = DockPlacement.Snap(point, area);
+            if (snap.Edge != edge) throw new Exception("Nearest edge was not selected.");
+            SetPlacement(snap, animate: false);
+            if (DockPlacement.Read(_placementPath) != snap) throw new Exception("Dock position did not persist.");
+            var panel = snap.Position(area, PanelWidth, 300);
+            if (!area.Contains(new Rect(panel, new Size(PanelWidth, 300)))) throw new Exception("Expanded panel is outside its work area.");
+        }
+    }
+
+    internal void TestLiveCollapse()
+    {
+        SetPlacement(DockPlacement.Default, animate: false);
+        Opacity = 0;
+        Show();
+        Pump(TimeSpan.FromMilliseconds(35));
+        Expand();
+        Pump(TimeSpan.FromMilliseconds(120));
+        if (_host.ActualWidth <= NotchWidth || _host.ActualHeight <= 60) throw new Exception("Expanded panel did not lay out.");
+        Collapse();
+        Pump(TimeSpan.FromMilliseconds(CollapseMotion.TotalMilliseconds + 40));
+        if (_expanded || _closing || Math.Abs(_host.ActualWidth - NotchWidth) > 1 || _host.ActualHeight > 28)
+            throw new Exception("Animated close did not settle at the notch bounds.");
+        Hide();
+    }
+
+    private void Pump(TimeSpan duration)
+    {
+        var frame = new DispatcherFrame();
+        var timer = new DispatcherTimer(DispatcherPriority.ApplicationIdle, Dispatcher) { Interval = duration };
+        timer.Tick += (_, _) => { timer.Stop(); frame.Continue = false; };
+        timer.Start();
+        Dispatcher.PushFrame(frame);
+    }
+
+    private void VerifyActionRow(Guid id)
+    {
+        if (_waitButtons[id].Parent is not DockPanel parent || _doneButtons[id].Parent != parent
+            || _deleteButtons[id].Parent != parent || _doneButtons[id] is not CheckBox)
+            throw new Exception("Compact task controls are not aligned.");
+    }
+
+    private static bool ForegroundIsFullscreen()
+    {
+        var hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var window)) return false;
+        GetWindowThreadProcessId(hwnd, out var pid);
+        if (pid == (uint)Environment.ProcessId) return false;
+        var name = new StringBuilder(64);
+        GetClassName(hwnd, name, name.Capacity);
+        if (name.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd") return false;
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        return GetMonitorInfo(MonitorFromWindow(hwnd, 2), ref info)
+            && window.Left <= info.Monitor.Left && window.Top <= info.Monitor.Top
+            && window.Right >= info.Monitor.Right && window.Bottom >= info.Monitor.Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct RectNative { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct MonitorInfo { public int Size; public RectNative Monitor, Work; public int Flags; }
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out RectNative rect);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+}

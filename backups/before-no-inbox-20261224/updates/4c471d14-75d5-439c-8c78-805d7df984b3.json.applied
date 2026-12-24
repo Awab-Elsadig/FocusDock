@@ -1,0 +1,1 @@
+{"title":"Awabio: consolidate MCP connections","waiting":true,"steps":[{"title":"Agree on one Awabio connection and no separate Auth0","done":true},{"title":"Claude implements unified MCP","done":false},{"title":"Verify OpenAI and Anthropic connections","done":false},{"title":"Remove old connections after new ones work","done":false}]}
