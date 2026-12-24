@@ -207,6 +207,24 @@ internal sealed partial class DockWindow
         Pump(TimeSpan.FromMilliseconds(300));
         Shot("3-editing");
         Row(team).Caption.Finish(save: false);
+        Click(Row(team).AddStep);
+        Pump(TimeSpan.FromMilliseconds(500));
+        Shot("3-subtask");
+        Click(Row(team).AddStep);
+        Pump(TimeSpan.FromMilliseconds(400));
+        // Drag the second subtask above the first.
+        var pair = _store.Steps(team).Select(x => x.Id).ToArray();
+        var lower = _list!.Slot(Key("step", pair[1]))!;
+        Expect(_list.BeginDrag(lower, new Point(100, VisualTreeHelper.GetOffset(lower).Y + 5)), "Subtask drag did not start.");
+        _list.DragTo(new Point(100, -200));
+        _list.Release();
+        Pump(TimeSpan.FromMilliseconds(400));
+        Expect(_store.Steps(team).Select(x => x.Id).SequenceEqual([pair[1], pair[0]]), "Subtask order did not change.");
+        Expect(_list.Children.IndexOf(lower) == _list.Children.IndexOf(_list.Slot(Key("task", team))) + 1, "Subtask row did not move under its task.");
+        _store.MoveStep(team, pair[1], pair[0], below: true);
+        Render();
+        Pump(TimeSpan.FromMilliseconds(400));
+        Row(team).Caption.Finish(save: false);
         Pump(TimeSpan.FromMilliseconds(100));
 
         // Drag the task with open subtasks to the top, then drag it back.

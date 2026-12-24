@@ -7,7 +7,7 @@ using System.Windows.Threading;
 
 namespace FocusDock;
 
-// Drag a task by its row to reorder it. Its open subtasks travel with it.
+// Drag a task or a subtask by its row to reorder it. A task takes its open subtasks with it.
 internal sealed partial class RowList
 {
     private sealed record Block(Guid Id, List<Reveal> Rows, double Top, double Height);
@@ -21,7 +21,9 @@ internal sealed partial class RowList
 
     // (task moved, task it landed next to, true when it landed below that task)
     internal Action<Guid, Guid, bool>? Moved;
+    internal Action<Guid, Guid, Guid, bool>? StepMoved; // (task, subtask moved, subtask it landed next to, below)
     internal Action? Released;
+    private Guid? _stepsOf;
     internal bool Dragging { get; private set; }
 
     protected override void OnPreviewMouseLeftButtonDown(MouseButtonEventArgs e)
@@ -32,7 +34,7 @@ internal sealed partial class RowList
         for (var node = e.OriginalSource as DependencyObject; node is Visual && node != this; node = VisualTreeHelper.GetParent(node))
         {
             if (node is ButtonBase or TextBox) return;
-            if (node is Reveal { Child: TaskRow } row) { _pressed = row; _press = e.GetPosition(this); return; }
+            if (node is Reveal { Child: TaskRow or StepRow } row) { _pressed = row; _press = e.GetPosition(this); return; }
         }
     }
 
@@ -70,6 +72,8 @@ internal sealed partial class RowList
     {
         if (Dragging || Children.Cast<Reveal>().Any(child => child.Leaving)) return false;
         _blocks = [];
+        _stepsOf = null;
+        if (row.Child is StepRow) return BeginStepDrag(row, at);
         List<Reveal>? rows = null;
         Guid id = default;
         double top = 0;
@@ -89,6 +93,25 @@ internal sealed partial class RowList
             else rows?.Add(child);
         }
         Close();
+        return Lift(row, at);
+    }
+
+    // Subtasks only move among the others of the same task.
+    private bool BeginStepDrag(Reveal row, Point at)
+    {
+        var all = Children.Cast<Reveal>().ToList();
+        var first = all.IndexOf(row);
+        if (first < 0) return false;
+        while (first > 0 && all[first - 1].Child is StepRow) first--;
+        if (first == 0 || !all[first - 1].Key.StartsWith("task:")) return false;
+        _stepsOf = Guid.Parse(all[first - 1].Key["task:".Length..]);
+        foreach (var step in all.Skip(first).TakeWhile(child => child.Child is StepRow))
+            _blocks.Add(new Block(Guid.Parse(step.Key["step:".Length..]), [step], VisualTreeHelper.GetOffset(step).Y, step.ActualHeight));
+        return Lift(row, at);
+    }
+
+    private bool Lift(Reveal row, Point at)
+    {
         _from = _to = _blocks.FindIndex(block => block.Rows[0] == row);
         if (_from < 0 || _blocks.Count < 2) return false;
         Dragging = true;
@@ -159,7 +182,8 @@ internal sealed partial class RowList
         var moved = _from != _to;
         var below = _to > _from;
         Dragging = _dropping = false;
-        if (moved) Moved?.Invoke(mine.Id, target.Id, below);
+        if (moved && _stepsOf is Guid task) StepMoved?.Invoke(task, mine.Id, target.Id, below);
+        else if (moved) Moved?.Invoke(mine.Id, target.Id, below);
         Released?.Invoke();
     }
 

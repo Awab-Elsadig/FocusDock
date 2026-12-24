@@ -44,6 +44,13 @@ internal sealed record DockTask(Guid Id, string Title, bool Waiting = false, Dat
         }
         // Added here, or removed online after it changed here.
         merged.AddRange(here.Where(step => !there.Contains(step.Id) && (!old.TryGetValue(step.Id, out var was) || was != step)));
+        // Rearranged here: keep this order. Otherwise the online order stands.
+        var known = (before ?? []).Select(s => s.Id).ToList();
+        if (!here.Select(s => s.Id).Where(old.ContainsKey).SequenceEqual(known.Where(mine.ContainsKey)))
+        {
+            var place = here.Select((s, i) => (s.Id, i)).ToDictionary(p => p.Id, p => p.i);
+            merged = merged.OrderBy(s => place.GetValueOrDefault(s.Id, int.MaxValue)).ToList();
+        }
         return [.. merged];
     }
 }
@@ -140,6 +147,18 @@ internal sealed class TaskStore(string file)
         if (title.Length is > 0 and <= 120)
             Change(id, t => t with { Steps = t.StepList.Select(s => s.Id == step ? s with { Title = title } : s).ToArray() });
     }
+
+    public void MoveStep(Guid id, Guid step, Guid target, bool below) => Change(id, t =>
+    {
+        var next = t.StepList.ToList();
+        var item = next.Find(s => s.Id == step);
+        if (item is null || step == target) return t;
+        next.Remove(item);
+        var at = next.FindIndex(s => s.Id == target);
+        if (at < 0) return t;
+        next.Insert(below ? at + 1 : at, item);
+        return t with { Steps = [.. next] };
+    });
 
     public const int StepLimit = 20;
 

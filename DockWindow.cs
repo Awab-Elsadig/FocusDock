@@ -111,7 +111,8 @@ internal sealed partial class DockWindow : Window
         // Clicking anywhere else in the dock saves the title being edited.
         PreviewMouseDown += (_, e) =>
         {
-            if (Keyboard.FocusedElement is TextBox { Tag: TitleText.Editing } box && !box.IsMouseOver) Keyboard.ClearFocus();
+            if (Keyboard.FocusedElement is TextBox { Tag: TitleText.Editing, Parent: FrameworkElement { Parent: TitleText editor } } && !editor.IsMouseOver)
+                Keyboard.ClearFocus();
         };
         Activated += (_, _) => RefreshFromAwabio();
         // Clicking anywhere else closes the dock.

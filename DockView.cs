@@ -109,6 +109,7 @@ internal sealed partial class DockWindow
     private RowList NewList() => new()
     {
         Moved = (id, target, below) => Apply(() => _store.Move(id, target, below)),
+        StepMoved = (task, step, target, below) => Apply(() => _store.MoveStep(task, step, target, below)),
         Released = () => { if (_renderPending) Render(); }
     };
 
@@ -270,8 +271,9 @@ internal sealed partial class DockWindow
         var body = new StackPanel { Margin = new Thickness(10, 0, 10, 8) };
         layout.Children.Add(body);
         body.Children.Add(TabBar());
-        body.Children.Add(_entry = new Reveal(Input(_draft, "Add a task", "New task", out _composer), shown: _tab == Tab.Active));
+        var entry = Input(_draft, "Add a task", "New task", out _composer);
         var input = _composer;
+        body.Children.Add(_entry = new Reveal(WithButtons(entry, input, () => { if (AddTask()) input.Text = _draft; }, "Add task"), shown: _tab == Tab.Active));
         input.TextChanged += (_, _) => _draft = input.Text;
         input.KeyDown += (_, e) =>
         {
@@ -363,16 +365,21 @@ internal sealed partial class DockWindow
 
     private FrameworkElement StepInput(Guid id, string title)
     {
-        var box = Input("", "Add a subtask", "New subtask for " + title, out var field);
-        box.Margin = new Thickness(28, 3, 4, 5);
-        field.KeyDown += (_, e) =>
+        var input = Input("", "Add a subtask", "New subtask for " + title, out var field);
+        void Submit()
         {
-            if (e.Key != System.Windows.Input.Key.Enter) return;
-            e.Handled = true;
             if (string.IsNullOrWhiteSpace(field.Text)) return;
             var text = field.Text;
             field.Text = "";
             Apply(() => _store.AddStep(id, text));
+        }
+        var box = WithButtons(input, field, Submit, "Add subtask", () => { _addStepFor = null; Render(); });
+        box.Margin = new Thickness(28, 3, 2, 5);
+        field.KeyDown += (_, e) =>
+        {
+            if (e.Key != System.Windows.Input.Key.Enter) return;
+            e.Handled = true;
+            Submit();
         };
         field.Loaded += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () => Keyboard.Focus(field));
         return box;
@@ -390,6 +397,33 @@ internal sealed partial class DockWindow
             _toast.Show(true);
         }
         else _toast.Show(false);
+    }
+
+    // Puts an add button beside a text box once something is typed, and a close button if there is one to close.
+    private static DockPanel WithButtons(FrameworkElement input, TextBox field, Action submit, string name, Action? close = null)
+    {
+        var row = new DockPanel();
+        void Side(Button button)
+        {
+            button.Focusable = false; // the text box keeps the keyboard
+            button.Margin = new Thickness(2, 0, 0, 0);
+            DockPanel.SetDock(button, Dock.Right);
+            row.Children.Add(button);
+        }
+        if (close is not null) Side(IconButton("close", close, "Close", "Close"));
+        var add = IconButton("done", submit, name, name, lit: false);
+        add.Visibility = string.IsNullOrWhiteSpace(field.Text) ? Visibility.Collapsed : Visibility.Visible;
+        field.TextChanged += (_, _) =>
+        {
+            var show = string.IsNullOrWhiteSpace(field.Text) ? Visibility.Collapsed : Visibility.Visible;
+            if (add.Visibility == show) return;
+            add.Visibility = show;
+            add.Opacity = 0;
+            Motion.To(add, OpacityProperty, 1, 160);
+        };
+        Side(add);
+        row.Children.Add(input);
+        return row;
     }
 
     private static Grid Input(string text, string hint, string name, out TextBox box)

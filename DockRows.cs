@@ -270,7 +270,18 @@ internal sealed class TitleText : Grid
             box.CaretIndex = box.Text.Length;
         });
         Label.Visibility = Visibility.Hidden;
-        Children.Add(box);
+        var panel = new DockPanel { Margin = box.Margin, VerticalAlignment = VerticalAlignment.Center };
+        box.Margin = default;
+        foreach (var (icon, name, save) in new[] { ("close", "Cancel edit", false), ("done", "Save", true) })
+        {
+            var button = DockWindow.IconButton(icon, () => Finish(save), name, name);
+            button.Focusable = false; // clicking must not save before "cancel" is heard
+            button.Margin = new Thickness(2, 0, 0, 0);
+            DockPanel.SetDock(button, Dock.Right);
+            panel.Children.Add(button);
+        }
+        panel.Children.Add(box);
+        Children.Add(panel);
     }
 
     internal void Finish(bool save)
@@ -278,7 +289,7 @@ internal sealed class TitleText : Grid
         if (Box is not { } box) return;
         Box = null;
         var text = box.Text.Trim();
-        Children.Remove(box);
+        Children.Remove((UIElement)box.Parent);
         Label.Visibility = Visibility.Visible;
         if (!save || text.Length == 0 || text == Label.Text) return;
         Label.Text = text;

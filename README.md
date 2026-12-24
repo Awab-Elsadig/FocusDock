@@ -2,7 +2,7 @@
 A compact always-on-top Windows checklist for keeping the current work in view.
 
 - Closed, the dock shows the number of active tasks and a + button. Click + to type a task and press Enter. Click the number to open the list, and click outside, press Esc or click the header to close it. Drag it to the top, left or right edge. Its position is remembered and it starts closed. Fullscreen apps hide it temporarily.
-- Subtasks are saved with their task and hidden behind a count such as 2/5. Each task has icons to add a subtask, move it to Waiting, or delete it. Only the checkbox completes a task. Drag a task to reorder it, and click a task or subtask title to edit it.
+- Subtasks are saved with their task and hidden behind a count such as 2/5. Each task has icons to add a subtask, move it to Waiting, or delete it. Only the checkbox completes a task. Drag a task or subtask to reorder it, and click its title to edit it. Everything that works with the keyboard also has a button.
 - Active, Waiting and Done are tabs at the top. Quick add has a button that closes when empty and adds when typed. Undo the last completion or deletion within 5 seconds, or restore any of the last 20 items from Done.
 - Right-click the header to toggle startup, snap to an edge or quit. Tasks stay on this PC and survive restarts.
 - Animations follow the Windows "Animation effects" setting.

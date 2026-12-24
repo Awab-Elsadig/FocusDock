@@ -142,6 +142,15 @@ internal static class SyncTests
             Expect(side.StepList.Length == 2 && side.StepList[0] == one with { Title = "One, renamed", Done = false }, "a tick and a rename of one subtask were not both kept.");
         Expect(There(old).StepList.Length == 0 && Here(video) is { Waiting: true, Done: not null }, "a removal or a completion did not cross over.");
 
+        // Subtasks rearranged here reach Awabio, and an order set there comes back.
+        store.MoveStep(paper, store.Steps(paper)[1].Id, store.Steps(paper)[0].Id, below: false);
+        var turned = store.Steps(paper).Select(s => s.Id).ToArray();
+        Exchange();
+        Expect(store.Steps(paper).Select(s => s.Id).SequenceEqual(turned) && There(paper).StepList.Select(s => s.Id).SequenceEqual(turned), "the subtask order did not sync.");
+        awabio.Edit(paper, t => t with { Steps = [.. t.StepList.Reverse()] });
+        Exchange();
+        Expect(store.Steps(paper).Select(s => s.Id).SequenceEqual(turned.Reverse()), "a subtask order from Awabio was not followed.");
+
         // Something changes here while Awabio is answering, and Awabio has news of its own.
         var fresh = new DockStep(Guid.NewGuid(), "From Awabio");
         awabio.Edit(paper, t => t with { Steps = [.. t.StepList, fresh] });
