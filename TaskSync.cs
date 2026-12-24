@@ -15,9 +15,11 @@ internal sealed class TaskSync(Uri endpoint, string token, string stateFile)
         Timeout = TimeSpan.FromSeconds(10),
         MaxResponseContentBufferSize = 2 * 1024 * 1024
     };
-    internal sealed record Snapshot(List<DockTask> Items, string Revision);
+    internal sealed record Snapshot(List<DockTask> Items, string Revision, bool SupportsSteps = false);
     internal sealed record Result(Snapshot State, HashSet<Guid> ReconciledDeletes);
     private sealed record Changes(string ExpectedRevision, List<DockTask> Items, List<Guid> DeletedIds);
+
+    private const int Batch = 100;
 
     // The last snapshot received, reused when the server answers "not modified".
     private Snapshot? _last;
@@ -53,6 +55,8 @@ internal sealed class TaskSync(Uri endpoint, string token, string stateFile)
     private static Snapshot? Validate(Snapshot? state) =>
         state is { Items: not null, Revision.Length: > 0 } &&
         state.Items.All(t => t is { Title.Length: > 0 and <= 120, Tint: >= -1 and < TaskStore.TintCount } && t.Id != Guid.Empty) &&
+        state.Items.All(t => t.StepList.All(s => s is { Title.Length: > 0 and <= 120 } && s.Id != Guid.Empty) &&
+            t.StepList.Select(s => s.Id).Distinct().Count() == t.StepList.Length) &&
         state.Items.Select(t => t.Id).Distinct().Count() == state.Items.Count ? state : null;
 
     internal async Task<Result?> ExchangeAsync(List<DockTask> local, HashSet<Guid> explicitlyDeleted)
@@ -63,24 +67,27 @@ internal sealed class TaskSync(Uri endpoint, string token, string stateFile)
         var remote = next.Items.ToDictionary(t => t.Id);
         var localIds = local.Select(t => t.Id).ToHashSet();
         var writes = new List<DockTask>();
+        // An Awabio without subtask sync refuses them, so there they stay on this PC.
+        void Send(DockTask task) => writes.Add(next.SupportsSteps ? task with { Steps = task.StepList } : task with { Steps = null });
         foreach (var item in local)
         {
             baseline.TryGetValue(item.Id, out var before);
             remote.TryGetValue(item.Id, out var online);
-            if (item == before || item == online) continue;
-            writes.Add(before is null || online is null ? item : item with
+            if (online is null)
             {
-                Title = item.Title == before.Title ? online.Title : item.Title,
-                Done = item.Done == before.Done ? online.Done : item.Done,
-                Waiting = item.Waiting == before.Waiting ? online.Waiting : item.Waiting,
-                Tint = item.Tint == before.Tint ? online.Tint : item.Tint
-            });
+                // Unchanged here and gone online: it was deleted there. An earlier copy without subtasks says nothing about them.
+                if (before is null || item != (before.Steps is null ? before with { Steps = item.Steps } : before)) Send(item);
+                continue;
+            }
+            if (item == before) continue;
+            var merged = item.MergeInto(before, online);
+            if (merged != (online.Steps is null ? online with { Steps = merged.Steps } : online)) Send(merged);
         }
         var deletes = explicitlyDeleted.Where(id => !localIds.Contains(id) &&
             remote.TryGetValue(id, out var online) && baseline.TryGetValue(id, out var before) && before == online).ToList();
-        while (writes.Count > 250 || deletes.Count > 500)
+        while (writes.Count > Batch || deletes.Count > 500)
         {
-            var sentWrites = writes.Take(250).ToList();
+            var sentWrites = writes.Take(Batch).ToList();
             var sentDeletes = deletes.Take(500).ToList();
             next = await RequestAsync(new Changes(next.Revision, sentWrites, sentDeletes));
             if (next is null) return null;

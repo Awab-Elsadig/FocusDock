@@ -336,7 +336,7 @@ internal sealed partial class DockWindow
     private void AddTaskRows(List<RowSpec> rows, DockTask task)
     {
         var id = task.Id;
-        var steps = _details.Steps(id);
+        var steps = task.StepList;
         var open = _openSteps.Contains(id) && (steps.Length > 0 || _addStepFor == id);
         rows.Add(new(Key("task", id), () => new TaskRow(task,
             done: () => { _justCompleted = true; Apply(() => _store.Complete(id), undoable: true); },
@@ -352,9 +352,9 @@ internal sealed partial class DockWindow
         if (!open) return;
         foreach (var step in steps)
             rows.Add(new(Key("step", step.Id), () => new StepRow(step,
-                value => ApplyDetails(() => _details.ToggleStep(id, step.Id, value)),
-                () => ApplyDetails(() => _details.DeleteStep(id, step.Id))), row => ((StepRow)row).Update(step)));
-        if (_addStepFor == id && steps.Length < 20)
+                value => Apply(() => _store.ToggleStep(id, step.Id, value)),
+                () => Apply(() => _store.DeleteStep(id, step.Id))), row => ((StepRow)row).Update(step)));
+        if (_addStepFor == id && steps.Length < TaskStore.StepLimit)
             rows.Add(new(Key("add", id), () => StepInput(id, task.Title), _ => { }));
     }
 
@@ -369,7 +369,7 @@ internal sealed partial class DockWindow
             if (string.IsNullOrWhiteSpace(field.Text)) return;
             var text = field.Text;
             field.Text = "";
-            ApplyDetails(() => _details.AddStep(id, text));
+            Apply(() => _store.AddStep(id, text));
         };
         field.Loaded += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () => Keyboard.Focus(field));
         return box;

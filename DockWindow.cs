@@ -69,6 +69,7 @@ internal sealed partial class DockWindow : Window
         _placementPath = placementPath ?? Path.Combine(Program.DataFolder, "placement.json");
         _placement = DockPlacement.Read(_placementPath);
         _details = new DockDetails(Path.Combine(Path.GetDirectoryName(_placementPath)!, "dock-details.json"));
+        _store.AdoptSteps(_details.SavedSteps);
         _view = View.Closed;
         Title = "Focus Dock";
         FontFamily = Jakarta;
@@ -337,14 +338,6 @@ internal sealed partial class DockWindow : Window
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _error = "Couldn’t save to this PC. Try again."; }
         Render();
         Dispatcher.BeginInvoke(() => { _ = SyncTasksAsync(); });
-    }
-
-    // Subtasks stay on this PC, so changing one has nothing to send.
-    private void ApplyDetails(Action action)
-    {
-        try { action(); _error = null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _error = "Couldn’t save to this PC. Try again."; }
-        Render();
     }
 
     private bool AddTask()

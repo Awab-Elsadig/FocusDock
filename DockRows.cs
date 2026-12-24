@@ -281,7 +281,7 @@ internal sealed class TaskRow : ToolRow
             Wait.ToolTip = _waiting ? "Resume" : "Move to Waiting";
             AutomationProperties.SetName(Wait, (_waiting ? "Resume " : "Mark waiting: ") + task.Title);
         }
-        AddStep.Visibility = steps.Length < 20 ? Visibility.Visible : Visibility.Hidden;
+        AddStep.Visibility = steps.Length < TaskStore.StepLimit ? Visibility.Visible : Visibility.Hidden;
         Appear(Steps, steps.Length > 0);
         if (steps.Length > 0) Motion.Say(_tally, $"{steps.Count(step => step.Done)}/{steps.Length}");
         if (IsLoaded) Motion.To(_turn, RotateTransform.AngleProperty, open ? 90 : 0, 200); else _turn.Angle = open ? 90 : 0;
@@ -323,6 +323,7 @@ internal sealed class StepRow : ToolRow
 
     internal void Update(DockStep step)
     {
+        Motion.Say(_title, step.Title);
         Box.IsChecked = step.Done;
         _title.TextDecorations = step.Done ? TextDecorations.Strikethrough : null;
         Motion.To(_title, OpacityProperty, step.Done ? .55 : 1, 160);

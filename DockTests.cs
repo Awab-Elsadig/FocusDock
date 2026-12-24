@@ -34,13 +34,13 @@ internal sealed partial class DockWindow
         var video = _store.Active.First(x => !x.Waiting).Id;
         var pdf = _store.Active.Last().Id;
 
-        _details.AddStep(video, "Test step");
+        _store.AddStep(video, "Test step");
         Render();
-        var step = _details.Steps(video).Single();
+        var step = _store.Steps(video).Single();
         Expect(_list!.Row<StepRow>(Key("step", step.Id)) is null, "Subtasks must start hidden.");
         Click(Row(video).Steps);
         Click(_list.Row<StepRow>(Key("step", step.Id))!.Box);
-        Expect(_details.Steps(video).Single().Done && _store.Active.Any(t => t.Id == video), "Completing a subtask must not complete its task.");
+        Expect(_store.Steps(video).Single().Done && _store.Active.Any(t => t.Id == video), "Completing a subtask must not complete its task.");
         Click(Row(video).Steps);
         Expect(_list.Row<StepRow>(Key("step", step.Id)) is null, "Subtasks did not hide again.");
 
@@ -179,8 +179,8 @@ internal sealed partial class DockWindow
 
         foreach (var title in new[] { "Get the Brunei Video Ready", "Optimization Team 2: prepare presentation", "Career: applications by Dec 31" }) _store.Add(title);
         var team = _store.Active.Single(t => t.Title.StartsWith("Optimization")).Id;
-        foreach (var name in new[] { "Paper approved", "Collect remaining team notes" }) _details.AddStep(team, name);
-        _details.ToggleStep(team, _details.Steps(team)[0].Id, true);
+        foreach (var name in new[] { "Paper approved", "Collect remaining team notes" }) _store.AddStep(team, name);
+        _store.ToggleStep(team, _store.Steps(team)[0].Id, true);
         Render();
         Pump(TimeSpan.FromMilliseconds(500));
         Click(Row(team).Steps);
@@ -212,12 +212,12 @@ internal sealed partial class DockWindow
         Expect(Order().StartsWith("Optimization") && _list.Children.IndexOf(slot) == 0 && slot.SlideY == 0 && !_list.Dragging, "Drag to the top failed: " + Order());
         var saved = new TaskStore(Path.Combine(Path.GetDirectoryName(_placementPath)!, "tasks.json")).Active.First(x => !x.Waiting).Id;
         Expect(saved == team, "New order was not saved.");
-        Expect(_list.Children.IndexOf(_list.Slot(Key("step", _details.Steps(team)[0].Id))) == 1, "Subtasks did not travel with their task.");
+        Expect(_list.Children.IndexOf(_list.Slot(Key("step", _store.Steps(team)[0].Id))) == 1, "Subtasks did not travel with their task.");
         var other = before.Split('|').TakeWhile(x => !x.StartsWith("Optimization")).Count();
         Expect(_list.BeginDrag(slot, new Point(100, 10)), "Second drag did not start.");
         var target = _list.Children.Cast<Reveal>().Where(x => x.Key.StartsWith("task:") && x != slot).ElementAt(other - 1);
         _list.DragTo(new Point(100, 10 + VisualTreeHelper.GetOffset(target).Y + target.ActualHeight - slot.ActualHeight
-            - _details.Steps(team).Sum(s => _list.Slot(Key("step", s.Id))!.ActualHeight)));
+            - _store.Steps(team).Sum(s => _list.Slot(Key("step", s.Id))!.ActualHeight)));
         _list.Release();
         Pump(TimeSpan.FromMilliseconds(400));
         Expect(Order() == before, "Drag back down failed: " + Order());

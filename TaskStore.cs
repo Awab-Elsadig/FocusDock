@@ -1,9 +1,52 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace FocusDock;
 
-internal sealed record DockTask(Guid Id, string Title, bool Waiting = false, DateTimeOffset? Done = null, int Tint = -1);
+internal sealed record DockStep(Guid Id, string Title, bool Done = false);
+
+// Steps is null when they are unknown: saved before subtasks synced, or sent by an Awabio without subtask sync.
+internal sealed record DockTask(Guid Id, string Title, bool Waiting = false, DateTimeOffset? Done = null, int Tint = -1,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DockStep[]? Steps = null)
+{
+    internal DockStep[] StepList => Steps ?? [];
+
+    public bool Equals(DockTask? other) => other is not null && Id == other.Id && Title == other.Title && Waiting == other.Waiting
+        && Done == other.Done && Tint == other.Tint && StepList.AsSpan().SequenceEqual(other.StepList);
+    public override int GetHashCode() => HashCode.Combine(Id, Title, Waiting, Done, Tint, StepList.Length);
+
+    // Keeps what changed here since "before" and takes everything else from the online copy.
+    internal DockTask MergeInto(DockTask? before, DockTask online) => before is null ? this with { Steps = MergeSteps(null, Steps, online.Steps) } : this with
+    {
+        Title = Title == before.Title ? online.Title : Title,
+        Done = Done == before.Done ? online.Done : Done,
+        Waiting = Waiting == before.Waiting ? online.Waiting : Waiting,
+        Tint = Tint == before.Tint ? online.Tint : Tint,
+        Steps = MergeSteps(before.Steps, Steps, online.Steps)
+    };
+
+    // Without a known earlier state nothing is removed or unticked: both checklists are joined.
+    private static DockStep[]? MergeSteps(DockStep[]? before, DockStep[]? here, DockStep[]? online)
+    {
+        if (online is null) return here;
+        if (here is null) return online;
+        var old = (before ?? []).ToDictionary(s => s.Id);
+        var mine = here.ToDictionary(s => s.Id);
+        var there = online.Select(s => s.Id).ToHashSet();
+        var merged = new List<DockStep>();
+        foreach (var step in online)
+        {
+            old.TryGetValue(step.Id, out var was);
+            if (!mine.TryGetValue(step.Id, out var own)) { if (was != step) merged.Add(step); } // Removed here, unless it changed online.
+            else if (was is null) merged.Add(own with { Done = own.Done || step.Done });
+            else merged.Add(new DockStep(step.Id, own.Title == was.Title ? step.Title : own.Title, own.Done == was.Done ? step.Done : own.Done));
+        }
+        // Added here, or removed online after it changed here.
+        merged.AddRange(here.Where(step => !there.Contains(step.Id) && (!old.TryGetValue(step.Id, out var was) || was != step)));
+        return [.. merged];
+    }
+}
 
 internal sealed class TaskStore(string file)
 {
@@ -14,6 +57,10 @@ internal sealed class TaskStore(string file)
     public IEnumerable<DockTask> Active => Items.Where(t => t.Done is null);
     public IEnumerable<DockTask> History => Items.Where(t => t.Done is not null).OrderByDescending(t => t.Done).Take(HistoryLimit);
     internal bool SyncEnabled { get; set; }
+
+    // Subtasks used to live in dock-details.json. That file is left as it was.
+    internal void AdoptSteps(IReadOnlyDictionary<Guid, DockStep[]> saved) =>
+        Items = Items.Select(t => t.Steps is null ? t with { Steps = saved.GetValueOrDefault(t.Id) ?? [] } : t).ToList();
     private string DeleteJournalFile => file + ".sync-deleted";
     internal HashSet<Guid> ReadDeletes()
     {
@@ -35,8 +82,11 @@ internal sealed class TaskStore(string file)
         var merged = new List<DockTask>();
         foreach (var item in Items)
         {
-            if (!originals.TryGetValue(item.Id, out var before) || item != before) merged.Add(item);
-            else if (byId.TryGetValue(item.Id, out var online)) merged.Add(online);
+            byId.TryGetValue(item.Id, out var online);
+            // Changed here while the sync was running: keep that change on top of what came back.
+            if (!originals.TryGetValue(item.Id, out var before) || item != before)
+                merged.Add(before is null || online is null ? item : item.MergeInto(before, online));
+            else if (online is not null) merged.Add(online.Steps is null ? online with { Steps = item.Steps } : online);
         }
         foreach (var item in remote)
             if (!now.ContainsKey(item.Id) && (!pendingDeletes.Contains(item.Id) || reconciledDeletes.Contains(item.Id))) merged.Add(item);
@@ -54,7 +104,7 @@ internal sealed class TaskStore(string file)
         var title = text.Trim();
         if (title.Length is 0 or > 120) return false;
         var tint = ((Items.LastOrDefault()?.Tint ?? -1) + 1) % TintCount;
-        Commit([.. Items, new DockTask(Guid.NewGuid(), title, Tint: tint)]);
+        Commit([.. Items, new DockTask(Guid.NewGuid(), title, Tint: tint, Steps: [])]);
         return true;
     }
 
@@ -72,6 +122,23 @@ internal sealed class TaskStore(string file)
     }
 
     public void ToggleWaiting(Guid id) => Change(id, t => t.Done is null ? t with { Waiting = !t.Waiting } : t);
+
+    public const int StepLimit = 20;
+
+    internal DockStep[] Steps(Guid id) => Items.Find(t => t.Id == id)?.StepList ?? [];
+
+    public void AddStep(Guid id, string text)
+    {
+        var title = text.Trim();
+        if (title.Length is > 0 and <= 120 && Steps(id).Length < StepLimit)
+            Change(id, t => t with { Steps = [.. t.StepList, new DockStep(Guid.NewGuid(), title)] });
+    }
+
+    public void ToggleStep(Guid id, Guid step, bool done) =>
+        Change(id, t => t with { Steps = t.StepList.Select(s => s.Id == step ? s with { Done = done } : s).ToArray() });
+
+    public void DeleteStep(Guid id, Guid step) =>
+        Change(id, t => t with { Steps = t.StepList.Where(s => s.Id != step).ToArray() });
 
     public void Complete(Guid id)
     {

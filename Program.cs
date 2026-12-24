@@ -44,6 +44,7 @@ internal static class Program
             window.TestInteractions();
             var motion = window.TestMotion(images);
             window.TestRetries();
+            SyncTests.Run(Path.Combine(dir, "sync"));
             var kept = store.Active.Count();
             if (new TaskStore(path).Active.Count() != kept) throw new Exception("Active tasks were not restored from disk.");
             foreach (var task in store.Active.ToArray()) store.Complete(task.Id);
@@ -59,7 +60,7 @@ internal static class Program
                 throw new Exception("History limit failed.");
             window.Close();
             app.Shutdown();
-            File.WriteAllText(report, "PASS: tasks, hidden subtasks, waiting, undo, Done, quick add, edges, reload, history limit, animations, interrupted animations, and the five-retry limit. " + motion);
+            File.WriteAllText(report, "PASS: tasks, hidden subtasks, waiting, undo, Done, quick add, edges, reload, history limit, animations, interrupted animations, the five-retry limit, and two-way status and subtask sync. " + motion);
             return 0;
         }
         catch (Exception e) { File.WriteAllText(report, e.ToString()); return 1; }
