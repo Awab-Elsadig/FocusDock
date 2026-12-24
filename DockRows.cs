@@ -214,18 +214,82 @@ internal class ToolRow : Border
     protected void Shade() => Motion.Tint(Fill,
         _lifted ? Color.FromRgb(0x22, 0x2B, 0x3B) : Color.FromArgb((byte)(IsMouseOver ? 255 : 0), 0x18, 0x1F, 0x2C), IsLoaded);
 
-    protected static TextBlock Title(string text, Brush color)
+}
+
+// A title that turns into a text box when clicked. Enter or clicking elsewhere saves, Escape cancels.
+internal sealed class TitleText : Grid
+{
+    internal const string Editing = "edit";
+    private readonly Action<string> _save;
+    private bool _pressed;
+    internal readonly TextBlock Label;
+    internal TextBox? Box { get; private set; }
+
+    internal TitleText(string text, Brush color, Action<string> save)
     {
-        var title = DockWindow.Text(text, color, 12.5, wrap: true);
-        title.Margin = new Thickness(33, 5, 4, 5);
-        title.VerticalAlignment = VerticalAlignment.Center;
-        return title;
+        _save = save;
+        Label = DockWindow.Text(text, color, 12.5, wrap: true);
+        Label.Margin = new Thickness(33, 5, 4, 5);
+        Label.VerticalAlignment = VerticalAlignment.Center;
+        // Only the words are clickable, so the empty part of the row is still free to drag.
+        Label.HorizontalAlignment = HorizontalAlignment.Left;
+        Label.Cursor = Cursors.IBeam;
+        Label.MouseLeftButtonDown += (_, _) => _pressed = true;
+        Label.MouseLeave += (_, _) => _pressed = false;
+        Label.MouseLeftButtonUp += (_, e) =>
+        {
+            if (!_pressed) return;
+            _pressed = false;
+            e.Handled = true;
+            Begin();
+        };
+        Children.Add(Label);
+    }
+
+    internal void Begin()
+    {
+        if (Box is not null) return;
+        var box = Box = new TextBox
+        {
+            Text = Label.Text, MaxLength = 120, Tag = Editing, TextWrapping = TextWrapping.Wrap, FontSize = 12.5,
+            Template = Theme.Composer, Padding = new Thickness(4, 3, 4, 3), Margin = new Thickness(26, 1, 0, 1),
+            Foreground = DockWindow.Ink, Background = DockWindow.Well, BorderBrush = DockWindow.BorderTone, CaretBrush = DockWindow.Ink,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        AutomationProperties.SetName(box, "Edit " + Label.Text);
+        box.KeyDown += (_, e) =>
+        {
+            if (e.Key is not (Key.Enter or Key.Escape)) return;
+            e.Handled = true;
+            Finish(save: e.Key == Key.Enter);
+        };
+        box.LostKeyboardFocus += (_, _) => Finish(save: true);
+        box.Loaded += (_, _) => Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, () =>
+        {
+            Keyboard.Focus(box);
+            box.CaretIndex = box.Text.Length;
+        });
+        Label.Visibility = Visibility.Hidden;
+        Children.Add(box);
+    }
+
+    internal void Finish(bool save)
+    {
+        if (Box is not { } box) return;
+        Box = null;
+        var text = box.Text.Trim();
+        Children.Remove(box);
+        Label.Visibility = Visibility.Visible;
+        if (!save || text.Length == 0 || text == Label.Text) return;
+        Label.Text = text;
+        _save(text);
     }
 }
 
 internal sealed class TaskRow : ToolRow
 {
     private readonly SolidColorBrush _ink = new(((SolidColorBrush)DockWindow.Ink).Color);
+    internal readonly TitleText Caption;
     private readonly TextBlock _title, _tally;
     private readonly RotateTransform _turn = new();
     private readonly Border _glow = new() { Background = DockWindow.Blue, CornerRadius = new CornerRadius(8), Opacity = 0, IsHitTestVisible = false };
@@ -233,9 +297,10 @@ internal sealed class TaskRow : ToolRow
     internal readonly CheckBox Done;
     internal readonly Button Wait, AddStep, Delete, Steps;
 
-    internal TaskRow(DockTask task, Action done, Action wait, Action addStep, Action delete, Action steps)
+    internal TaskRow(DockTask task, Action done, Action<string> rename, Action wait, Action addStep, Action delete, Action steps)
     {
-        _title = Title(task.Title, _ink);
+        Caption = new TitleText(task.Title, _ink, rename);
+        _title = Caption.Label;
         _title.FontFamily = DockWindow.JakartaSemi;
         Done = DockWindow.Box(false, "Complete task " + task.Title, value =>
         {
@@ -263,7 +328,7 @@ internal sealed class TaskRow : ToolRow
         DockPanel.SetDock(Steps, Dock.Right);
         Line.Children.Insert(1, Steps);
         Main.Children.Add(_glow);
-        Main.Children.Add(_title);
+        Main.Children.Add(Caption);
         Main.Children.Add(Done);
         Line.Children.Add(Main);
     }
@@ -307,16 +372,18 @@ internal sealed class StepRow : ToolRow
 {
     internal readonly CheckBox Box;
     private readonly TextBlock _title;
+    internal readonly TitleText Caption;
 
-    internal StepRow(DockStep step, Action<bool> toggle, Action delete)
+    internal StepRow(DockStep step, Action<bool> toggle, Action delete, Action<string> rename)
     {
         MinHeight = 28;
         Margin = new Thickness(22, 0, 0, 0);
-        _title = Title(step.Title, DockWindow.Ink);
+        Caption = new TitleText(step.Title, DockWindow.Ink, rename);
+        _title = Caption.Label;
         Box = DockWindow.Box(step.Done, "Subtask: " + step.Title, toggle);
         Box.HorizontalAlignment = HorizontalAlignment.Left;
         SetTools(DockWindow.IconButton("close", delete, "Remove subtask " + step.Title, "Remove subtask", danger: true));
-        Main.Children.Add(_title);
+        Main.Children.Add(Caption);
         Main.Children.Add(Box);
         Line.Children.Add(Main);
     }
@@ -325,6 +392,7 @@ internal sealed class StepRow : ToolRow
     {
         Motion.Say(_title, step.Title);
         Box.IsChecked = step.Done;
+        Motion.Say(_title, step.Title);
         _title.TextDecorations = step.Done ? TextDecorations.Strikethrough : null;
         Motion.To(_title, OpacityProperty, step.Done ? .55 : 1, 160);
     }

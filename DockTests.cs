@@ -69,6 +69,22 @@ internal sealed partial class DockWindow
         Click(_undo);
         Click(Finished(pdf).Restore);
 
+        // Editing titles.
+        Click(_tabs[1]);
+        Row(video).Caption.Begin();
+        Row(video).Caption.Box!.Text = "  Edit the video  ";
+        Row(video).Caption.Finish(save: true);
+        Expect(_store.Items.Single(x => x.Id == video).Title == "Edit the video", "Renaming a task failed.");
+        Row(video).Caption.Begin();
+        Row(video).Caption.Box!.Text = "Thrown away";
+        Row(video).Caption.Finish(save: false);
+        Row(video).Caption.Begin();
+        Row(video).Caption.Box!.Text = "   ";
+        Row(video).Caption.Finish(save: true);
+        Expect(_store.Items.Single(x => x.Id == video).Title == "Edit the video", "A cancelled or empty edit changed the title.");
+        _store.RenameStep(video, _store.Steps(video).Single().Id, "Renamed step");
+        Expect(_store.Steps(video).Single().Title == "Renamed step", "Renaming a subtask failed.");
+
         Click(_header);
         Expect(_view == View.Closed && _host.Width == NotchSize.Width, "Close failed.");
         Expect(_count!.Text == "1", "Closed count must leave out waiting tasks.");
@@ -187,6 +203,11 @@ internal sealed partial class DockWindow
         var opening = Watch(() => _host.ActualHeight, 450);
         Expect(!Motion.On || Between(opening) >= 4, "Opening subtasks did not animate the panel.");
         Shot("3-open");
+        Row(team).Caption.Begin();
+        Pump(TimeSpan.FromMilliseconds(300));
+        Shot("3-editing");
+        Row(team).Caption.Finish(save: false);
+        Pump(TimeSpan.FromMilliseconds(100));
 
         // Drag the task with open subtasks to the top, then drag it back.
         string Order() => string.Join("|", _store.Active.Where(x => !x.Waiting).Select(x => x.Title));

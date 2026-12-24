@@ -103,9 +103,15 @@ internal sealed partial class DockWindow : Window
         PreviewKeyDown += (_, e) =>
         {
             if (e.Key != System.Windows.Input.Key.Escape || _view == View.Closed) return;
+            if (Keyboard.FocusedElement is TextBox { Tag: TitleText.Editing }) return; // Escape cancels the edit first.
             e.Handled = true;
             if (_addStepFor is not null) { _addStepFor = null; Render(); }
             else Go(View.Closed);
+        };
+        // Clicking anywhere else in the dock saves the title being edited.
+        PreviewMouseDown += (_, e) =>
+        {
+            if (Keyboard.FocusedElement is TextBox { Tag: TitleText.Editing } box && !box.IsMouseOver) Keyboard.ClearFocus();
         };
         Activated += (_, _) => RefreshFromAwabio();
         // Clicking anywhere else closes the dock.
@@ -381,7 +387,7 @@ internal sealed partial class DockWindow : Window
             if (state is not null)
             {
                 var beforeApply = _store.Items.ToArray();
-                _store.ApplySync(captured, state.State.Items, state.ReconciledDeletes);
+                _store.ApplySync(captured, state.State.Items, state.ReconciledDeletes, state.State.SupportsOrder);
                 _taskSync?.SaveBaseline(state.State);
                 synced = true;
                 if (!beforeApply.SequenceEqual(_store.Items))

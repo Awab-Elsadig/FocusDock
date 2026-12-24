@@ -73,7 +73,7 @@ internal sealed class TaskStore(string file)
         File.WriteAllText(temp, JsonSerializer.Serialize(deletes));
         File.Move(temp, DeleteJournalFile, overwrite: true);
     }
-    internal void ApplySync(IReadOnlyList<DockTask> captured, IReadOnlyList<DockTask> remote, HashSet<Guid> reconciledDeletes)
+    internal void ApplySync(IReadOnlyList<DockTask> captured, IReadOnlyList<DockTask> remote, HashSet<Guid> reconciledDeletes, bool followOrder = false)
     {
         var originals = captured.ToDictionary(t => t.Id);
         var now = Items.ToDictionary(t => t.Id);
@@ -90,6 +90,12 @@ internal sealed class TaskStore(string file)
         }
         foreach (var item in remote)
             if (!now.ContainsKey(item.Id) && (!pendingDeletes.Contains(item.Id) || reconciledDeletes.Contains(item.Id))) merged.Add(item);
+        // Take Awabio's order, unless the list was rearranged here while the sync was running.
+        if (followOrder && Items.Select(t => t.Id).Where(originals.ContainsKey).SequenceEqual(captured.Select(t => t.Id).Where(now.ContainsKey)))
+        {
+            var place = remote.Select((t, i) => (t.Id, i)).ToDictionary(p => p.Id, p => p.i);
+            merged = merged.OrderBy(t => place.GetValueOrDefault(t.Id, int.MaxValue)).ToList();
+        }
         if (!Items.SequenceEqual(merged)) Commit(merged);
         if (pendingDeletes.RemoveWhere(id => Items.Any(t => t.Id == id) || reconciledDeletes.Contains(id)) > 0)
             SaveDeletes(pendingDeletes);
@@ -108,7 +114,6 @@ internal sealed class TaskStore(string file)
         return true;
     }
 
-    // The order is kept on this PC; Awabio does not store one.
     public void Move(Guid id, Guid target, bool below)
     {
         var next = Items.ToList();
@@ -122,6 +127,19 @@ internal sealed class TaskStore(string file)
     }
 
     public void ToggleWaiting(Guid id) => Change(id, t => t.Done is null ? t with { Waiting = !t.Waiting } : t);
+
+    public void Rename(Guid id, string text)
+    {
+        var title = text.Trim();
+        if (title.Length is > 0 and <= 120) Change(id, t => t with { Title = title });
+    }
+
+    public void RenameStep(Guid id, Guid step, string text)
+    {
+        var title = text.Trim();
+        if (title.Length is > 0 and <= 120)
+            Change(id, t => t with { Steps = t.StepList.Select(s => s.Id == step ? s with { Title = title } : s).ToArray() });
+    }
 
     public const int StepLimit = 20;
 

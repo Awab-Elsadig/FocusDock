@@ -15,9 +15,10 @@ internal sealed class TaskSync(Uri endpoint, string token, string stateFile)
         Timeout = TimeSpan.FromSeconds(10),
         MaxResponseContentBufferSize = 2 * 1024 * 1024
     };
-    internal sealed record Snapshot(List<DockTask> Items, string Revision, bool SupportsSteps = false);
+    internal sealed record Snapshot(List<DockTask> Items, string Revision, bool SupportsSteps = false, bool SupportsOrder = false);
     internal sealed record Result(Snapshot State, HashSet<Guid> ReconciledDeletes);
-    private sealed record Changes(string ExpectedRevision, List<DockTask> Items, List<Guid> DeletedIds);
+    private sealed record Changes(string ExpectedRevision, List<DockTask> Items, List<Guid> DeletedIds,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] List<Guid>? Order = null);
 
     private const int Batch = 100;
 
@@ -61,7 +62,8 @@ internal sealed class TaskSync(Uri endpoint, string token, string stateFile)
 
     internal async Task<Result?> ExchangeAsync(List<DockTask> local, HashSet<Guid> explicitlyDeleted)
     {
-        var baseline = ReadBaseline().ToDictionary(t => t.Id);
+        var seen = ReadBaseline();
+        var baseline = seen.ToDictionary(t => t.Id);
         var next = await RequestAsync();
         if (next is null) return null;
         var remote = next.Items.ToDictionary(t => t.Id);
@@ -85,6 +87,16 @@ internal sealed class TaskSync(Uri endpoint, string token, string stateFile)
         }
         var deletes = explicitlyDeleted.Where(id => !localIds.Contains(id) &&
             remote.TryGetValue(id, out var online) && baseline.TryGetValue(id, out var before) && before == online).ToList();
+        // Send the order only if it was rearranged here: otherwise it differs from what was last seen
+        // only by newer tasks at the end, and whatever Awabio has now wins.
+        List<Guid>? order = null;
+        var here = local.Select(t => t.Id).ToList();
+        var expected = seen.Select(t => t.Id).Where(localIds.Contains).Concat(here.Where(id => !baseline.ContainsKey(id)));
+        if (next.SupportsOrder && !here.SequenceEqual(expected))
+        {
+            var desired = here.Concat(next.Items.Select(t => t.Id).Where(id => !localIds.Contains(id))).ToList();
+            if (!desired.SequenceEqual(next.Items.Select(t => t.Id).Concat(here.Where(id => !remote.ContainsKey(id))))) order = desired;
+        }
         while (writes.Count > Batch || deletes.Count > 500)
         {
             var sentWrites = writes.Take(Batch).ToList();
@@ -94,9 +106,9 @@ internal sealed class TaskSync(Uri endpoint, string token, string stateFile)
             writes.RemoveRange(0, sentWrites.Count);
             deletes.RemoveRange(0, sentDeletes.Count);
         }
-        var result = writes.Count == 0 && deletes.Count == 0
+        var result = writes.Count == 0 && deletes.Count == 0 && order is null
             ? next
-            : await RequestAsync(new Changes(next.Revision, writes, deletes));
+            : await RequestAsync(new Changes(next.Revision, writes, deletes, order));
         return result is null ? null : new Result(result, explicitlyDeleted.Where(id => !localIds.Contains(id)).ToHashSet());
     }
 

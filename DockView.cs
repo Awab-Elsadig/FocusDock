@@ -46,6 +46,7 @@ internal sealed partial class DockWindow
     private void Go(View to)
     {
         if (_view == to) return;
+        Keyboard.ClearFocus(); // saves a title being edited
         var animate = IsLoaded && IsVisible && Motion.On;
         var from = HostRect();
         var old = _layout;
@@ -340,6 +341,7 @@ internal sealed partial class DockWindow
         var open = _openSteps.Contains(id) && (steps.Length > 0 || _addStepFor == id);
         rows.Add(new(Key("task", id), () => new TaskRow(task,
             done: () => { _justCompleted = true; Apply(() => _store.Complete(id), undoable: true); },
+            rename: title => Apply(() => _store.Rename(id, title)),
             wait: () => Apply(() => _store.ToggleWaiting(id)),
             addStep: () => { _addStepFor = _addStepFor == id ? null : id; _openSteps.Add(id); Render(); },
             delete: () => Apply(() => _store.Delete(id), undoable: true),
@@ -353,7 +355,8 @@ internal sealed partial class DockWindow
         foreach (var step in steps)
             rows.Add(new(Key("step", step.Id), () => new StepRow(step,
                 value => Apply(() => _store.ToggleStep(id, step.Id, value)),
-                () => Apply(() => _store.DeleteStep(id, step.Id))), row => ((StepRow)row).Update(step)));
+                () => Apply(() => _store.DeleteStep(id, step.Id)),
+                title => Apply(() => _store.RenameStep(id, step.Id, title))), row => ((StepRow)row).Update(step)));
         if (_addStepFor == id && steps.Length < TaskStore.StepLimit)
             rows.Add(new(Key("add", id), () => StepInput(id, task.Title), _ => { }));
     }

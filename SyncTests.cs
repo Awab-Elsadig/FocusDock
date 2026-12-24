@@ -17,7 +17,7 @@ internal static class SyncTests
         private readonly HttpListener _listener = new();
         internal readonly Uri Address;
         internal List<DockTask> Items = [];
-        internal bool SupportsSteps;
+        internal bool SupportsSteps, SupportsOrder;
         internal int Posts, Refused, Revision;
 
         internal FakeAwabio()
@@ -47,7 +47,7 @@ internal static class SyncTests
                 var body = JsonNode.Parse(new StreamReader(context.Request.InputStream).ReadToEnd())!;
                 var items = body["items"]!.AsArray();
                 // The current Awabio refuses fields it does not know.
-                if (!SupportsSteps && items.Any(item => item!.AsObject().ContainsKey("steps")) || (string?)body["expectedRevision"] != "r" + Revision)
+                if (!SupportsOrder && body["order"] is not null || !SupportsSteps && items.Any(item => item!.AsObject().ContainsKey("steps")) || (string?)body["expectedRevision"] != "r" + Revision)
                 {
                     Refused++;
                     context.Response.StatusCode = 400;
@@ -58,11 +58,14 @@ internal static class SyncTests
                     if (Items.FindIndex(t => t.Id == item.Id) is >= 0 and var at) Items[at] = item; else Items.Add(item);
                 var gone = body["deletedIds"].Deserialize<HashSet<Guid>>()!;
                 Items.RemoveAll(t => gone.Contains(t.Id));
+                if (body["order"]?.Deserialize<List<Guid>>() is { } order)
+                    Items = Items.OrderBy(t => order.IndexOf(t.Id) is >= 0 and var i ? i : int.MaxValue).ToList();
                 Revision++;
             }
             var sent = Items.Select(t => t with { Steps = SupportsSteps ? t.StepList : null }).ToList();
             var state = JsonSerializer.SerializeToNode(new { items = sent, revision = "r" + Revision }, Json)!;
             if (SupportsSteps) state["supportsSteps"] = true;
+            if (SupportsOrder) state["supportsOrder"] = true;
             var bytes = JsonSerializer.SerializeToUtf8Bytes(state);
             context.Response.ContentType = "application/json";
             context.Response.OutputStream.Write(bytes);
@@ -99,7 +102,7 @@ internal static class SyncTests
             var captured = store.Items.ToList();
             var result = Task.Run(() => sync.ExchangeAsync(captured, store.ReadDeletes())).GetAwaiter().GetResult() ?? throw new Exception("Sync: the exchange failed.");
             during?.Invoke();
-            store.ApplySync(captured, result.State.Items, result.ReconciledDeletes);
+            store.ApplySync(captured, result.State.Items, result.ReconciledDeletes, result.State.SupportsOrder);
             sync.SaveBaseline(result.State);
         }
         DockTask Here(Guid id) => store.Items.Single(t => t.Id == id);
@@ -153,6 +156,30 @@ internal static class SyncTests
         Exchange();
         Expect(store.Items.All(t => t.Id != video) && awabio.Items.All(t => t.Id != video), "a task deleted in Awabio came back.");
         Expect(new TaskStore(tasksFile).Items.SequenceEqual(store.Items) && File.ReadAllText(details) == untouched, "subtasks did not survive a restart, or the old file changed.");
+        // Order: kept here while Awabio cannot store it, sent once it can, then shared both ways.
+        List<Guid> Mine() => store.Items.Select(t => t.Id).ToList();
+        List<Guid> Theirs() => awabio.Items.Select(t => t.Id).ToList();
+        store.Add("Third");
+        Exchange();
+        store.Move(old, paper, below: false);
+        Exchange();
+        var arranged = Mine();
+        Expect(arranged[0] == old && !arranged.SequenceEqual(Theirs()), "the order was lost or sent to an older Awabio.");
+        awabio.SupportsOrder = true;
+        awabio.Revision++;
+        Exchange();
+        Expect(Mine().SequenceEqual(arranged) && Theirs().SequenceEqual(arranged), "the dock order did not reach Awabio.");
+        posts = awabio.Posts;
+        Exchange();
+        Expect(awabio.Posts == posts, "an unchanged order kept being sent.");
+        awabio.Items.Reverse();
+        awabio.Revision++;
+        Exchange();
+        Expect(Mine().SequenceEqual(Theirs()) && awabio.Posts == posts, "an order from Awabio was not followed.");
+        store.Move(Mine()[2], Mine()[0], below: false);
+        arranged = Mine();
+        Exchange();
+        Expect(Mine().SequenceEqual(arranged) && Theirs().SequenceEqual(arranged), "a new drag did not reach Awabio.");
         Expect(awabio.Refused == 0, "Awabio refused a request.");
     }
 }
